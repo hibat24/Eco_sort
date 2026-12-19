@@ -1,0 +1,8 @@
+streamlit
+ultralytics
+pillow
+streamlit-webrtc
+opencv-python-headless
+av
+torch
+torchvision
