@@ -1,8 +1,9 @@
 
 from pathlib import Path
-from collections import Counter
+from collections import Counter, deque
 from functools import partial
 import threading
+import time
 
 import streamlit as st
 import streamlit_webrtc as webrtc
@@ -33,6 +34,17 @@ YOLO_PATH = BASE_DIR / "weights" / "ecosort_best.pt"
 MOBILENET_PATH = BASE_DIR / "weights" / "mobilenetv3_best.pth"
 
 model_lock = threading.Lock()
+
+INFERENCE_EVERY = 4
+CLASSIFY_EVERY = 8
+
+
+@st.cache_resource
+def configure_torch_threads():
+    torch.set_num_threads(4)
+
+
+configure_torch_threads()
 
 # Couleurs BGR distinctes par catégorie
 CLASS_COLORS = {
@@ -101,14 +113,26 @@ def load_mobilenet(_version: float):
     classes = checkpoint["classes"]
     num_classes = len(classes)
     use_square_pad = bool(checkpoint.get("pad_to_square", False))
+    arch = checkpoint.get("arch", "mobilenet_v3_small")
 
-    # Même architecture que pendant l'entraînement
-    classifier = models.mobilenet_v3_small(weights=None)
-
-    classifier.classifier[3] = nn.Linear(
-        classifier.classifier[3].in_features,
-        num_classes
-    )
+    if arch == "mobilenet_v3_large":
+        classifier = models.mobilenet_v3_large(weights=None)
+        classifier.classifier[3] = nn.Linear(
+            classifier.classifier[3].in_features,
+            num_classes
+        )
+    elif arch == "efficientnet_b0":
+        classifier = models.efficientnet_b0(weights=None)
+        classifier.classifier[1] = nn.Linear(
+            classifier.classifier[1].in_features,
+            num_classes
+        )
+    else:
+        classifier = models.mobilenet_v3_small(weights=None)
+        classifier.classifier[3] = nn.Linear(
+            classifier.classifier[3].in_features,
+            num_classes
+        )
 
     classifier.load_state_dict(
         checkpoint["model_state_dict"]
@@ -187,6 +211,107 @@ def classify_crop(
     return class_name, score
 
 
+def resolve_detection_label(
+    mobile_class,
+    mobile_score,
+    alt_class,
+    alt_score,
+    yolo_class,
+    yolo_score,
+    cls_threshold,
+    is_single_class_yolo,
+):
+    """Decide final class and display label using classifier confidence & YOLO agreement."""
+    if mobile_class is None:
+        return yolo_class, f"{yolo_class} {yolo_score:.2f}"
+
+    if mobile_score < cls_threshold and (is_single_class_yolo or mobile_class != yolo_class):
+        if alt_class:
+            top2 = f"{mobile_class} {mobile_score*100:.0f}%, {alt_class} {alt_score*100:.0f}%"
+        else:
+            top2 = f"{mobile_class} {mobile_score*100:.0f}%"
+        return "Uncertain", f"Uncertain (top-2: {top2})"
+
+    return mobile_class, f"{mobile_class} {mobile_score:.2f}"
+
+
+class SimpleIoUTracker:
+    """Lightweight IoU tracker keeping the last N predictions per object for temporal smoothing."""
+
+    def __init__(self, iou_threshold: float = 0.3, history_len: int = 7, max_missed: int = 10):
+        self.iou_threshold = iou_threshold
+        self.history_len = history_len
+        self.max_missed = max_missed
+        self.next_id = 0
+        self.tracks = {}  # id -> {"bbox": (x1,y1,x2,y2), "history": deque, "missed": int}
+
+    @staticmethod
+    def _iou(a, b) -> float:
+        ax1, ay1, ax2, ay2 = a
+        bx1, by1, bx2, by2 = b
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+        inter = iw * ih
+        if inter == 0:
+            return 0.0
+        area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+        area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+        return inter / max(1e-6, area_a + area_b - inter)
+
+    def update(self, detections):
+        """
+        detections: list of (bbox, final_class, label)
+        Returns list of (bbox, smoothed_class, smoothed_label).
+        """
+        used_tracks = set()
+        results = []
+
+        for bbox, cls_name, label in detections:
+            best_tid = None
+            best_iou = self.iou_threshold
+            for tid, tr in self.tracks.items():
+                if tid in used_tracks:
+                    continue
+                score = self._iou(bbox, tr["bbox"])
+                if score >= best_iou:
+                    best_iou = score
+                    best_tid = tid
+
+            if best_tid is None:
+                best_tid = self.next_id
+                self.next_id += 1
+                self.tracks[best_tid] = {
+                    "bbox": bbox,
+                    "history": deque(maxlen=self.history_len),
+                    "missed": 0,
+                }
+
+            used_tracks.add(best_tid)
+            tr = self.tracks[best_tid]
+            tr["bbox"] = bbox
+            tr["missed"] = 0
+            tr["history"].append((cls_name, label))
+
+            # Majority class over the last N predictions
+            maj_class = Counter(c for c, _ in tr["history"]).most_common(1)[0][0]
+            # Use the most recent label matching the majority class
+            maj_label = next(
+                (lbl for c, lbl in reversed(tr["history"]) if c == maj_class),
+                label,
+            )
+            results.append((bbox, maj_class, maj_label))
+
+        # Prune stale tracks
+        for tid in list(self.tracks.keys()):
+            if tid not in used_tracks:
+                self.tracks[tid]["missed"] += 1
+                if self.tracks[tid]["missed"] > self.max_missed:
+                    del self.tracks[tid]
+
+        return results
+
+
 def draw_detection_box(image_bgr, x1, y1, x2, y2, label, color=(34, 197, 94)):
     h, w = image_bgr.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
@@ -244,7 +369,8 @@ class WasteVideoProcessor:
         image_transform,
         device,
         use_square_pad,
-        confidence
+        confidence,
+        cls_confidence=0.60,
     ):
 
         self.model = model
@@ -254,82 +380,166 @@ class WasteVideoProcessor:
         self.device = device
         self.use_square_pad = use_square_pad
         self.confidence = confidence
+        self.cls_confidence = cls_confidence
+        self.tracker = SimpleIoUTracker(iou_threshold=0.3, history_len=7, max_missed=10)
+        self.frame_count = 0
+        self.last_results = []  # list of ((x1, y1, x2, y2), label, color)
+        self.track_last_classified = {}  # track_id -> frame_count when MobileNet last ran
+        self._last_frame_time = None
+        self.fps = 0.0
+
+    def _match_track(self, bbox, used_tids):
+        best_tid = None
+        best_iou = self.tracker.iou_threshold
+        for tid, tr in self.tracker.tracks.items():
+            if tid in used_tids:
+                continue
+            score = self.tracker._iou(bbox, tr["bbox"])
+            if score >= best_iou:
+                best_iou = score
+                best_tid = tid
+        return best_tid
+
+    def _draw_last_results(self, image_bgr):
+        for (x1, y1, x2, y2), label, color in self.last_results:
+            draw_detection_box(image_bgr, x1, y1, x2, y2, label, color=color)
 
     def recv(self, frame):
+
+        now = time.perf_counter()
+        if self._last_frame_time is not None:
+            dt = now - self._last_frame_time
+            if dt > 0:
+                inst_fps = 1.0 / dt
+                self.fps = inst_fps if self.fps == 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
+        self._last_frame_time = now
 
         image = frame.to_ndarray(
             format="bgr24"
         )
+        self.frame_count += 1
+        should_infer = (self.frame_count % INFERENCE_EVERY == 1)
 
         try:
 
-            with model_lock:
+            if should_infer and model_lock.acquire(blocking=False):
+                try:
+                    # YOLO detection (agnostic_nms avoids overlapping boxes across classes)
+                    results = self.model.predict(
+                        source=image,
+                        conf=self.confidence,
+                        iou=0.5,
+                        agnostic_nms=True,
+                        imgsz=320,
+                        max_det=5,
+                        verbose=False
+                    )
 
-                # YOLO detection (agnostic_nms avoids overlapping boxes across classes)
-                results = self.model.predict(
-                    source=image,
-                    conf=self.confidence,
-                    iou=0.5,
-                    agnostic_nms=True,
-                    imgsz=640,
-                    verbose=False
-                )
+                    result = results[0]
 
-                result = results[0]
+                    # Utiliser YOLO pour la localisation, MobileNet pour le label
+                    is_single_class_yolo = len(self.model.names) == 1
+                    frame_detections = []
+                    used_tids = set()
+                    classified_bboxes = []
 
-                # Utiliser YOLO pour la localisation, MobileNet pour le label
-                annotated = image.copy()
+                    if result.boxes is not None:
 
-                if result.boxes is not None:
+                        for box in result.boxes:
 
-                    for box in result.boxes:
+                            x1, y1, x2, y2 = (
+                                box.xyxy[0]
+                                .cpu()
+                                .numpy()
+                                .astype(int)
+                            )
+                            bbox = (x1, y1, x2, y2)
 
-                        x1, y1, x2, y2 = (
-                            box.xyxy[0]
-                            .cpu()
-                            .numpy()
-                            .astype(int)
-                        )
+                            yolo_id = int(box.cls.item())
+                            yolo_score = float(box.conf.item())
+                            yolo_class = self.model.names[yolo_id]
 
-                        yolo_id = int(box.cls.item())
-                        yolo_score = float(box.conf.item())
-                        yolo_class = self.model.names[yolo_id]
+                            matched_tid = self._match_track(bbox, used_tids)
+                            reuse_label = False
+                            if matched_tid is not None:
+                                used_tids.add(matched_tid)
+                                tr = self.tracker.tracks[matched_tid]
+                                last_cls_frame = self.track_last_classified.get(
+                                    matched_tid, -CLASSIFY_EVERY
+                                )
+                                if (
+                                    tr["history"]
+                                    and (self.frame_count - last_cls_frame) < CLASSIFY_EVERY
+                                ):
+                                    maj_class = Counter(c for c, _ in tr["history"]).most_common(1)[0][0]
+                                    maj_label = next(
+                                        (lbl for c, lbl in reversed(tr["history"]) if c == maj_class),
+                                        tr["history"][-1][1],
+                                    )
+                                    frame_detections.append((bbox, maj_class, maj_label))
+                                    reuse_label = True
 
-                        # Extraire l'objet avec une légère marge de contexte
-                        h_img, w_img = image.shape[:2]
-                        pad_x = int((x2 - x1) * 0.05)
-                        pad_y = int((y2 - y1) * 0.05)
-                        crop = image[
-                            max(0, y1 - pad_y):min(h_img, y2 + pad_y),
-                            max(0, x1 - pad_x):min(w_img, x2 + pad_x)
-                        ]
+                            if not reuse_label:
+                                # Extraire l'objet avec une légère marge de contexte (5%)
+                                h_img, w_img = image.shape[:2]
+                                pad_x = int((x2 - x1) * 0.05)
+                                pad_y = int((y2 - y1) * 0.05)
+                                crop = image[
+                                    max(0, y1 - pad_y):min(h_img, y2 + pad_y),
+                                    max(0, x1 - pad_x):min(w_img, x2 + pad_x)
+                                ]
 
-                        # Classification MobileNet
-                        class_name, score = classify_crop(
-                            crop,
-                            self.classifier,
-                            self.classes,
-                            self.image_transform,
-                            self.device,
-                            use_square_pad=self.use_square_pad
-                        )
+                                # Classification MobileNet (top-2)
+                                class_name, score, alt_class, alt_score = classify_crop(
+                                    crop,
+                                    self.classifier,
+                                    self.classes,
+                                    self.image_transform,
+                                    self.device,
+                                    use_square_pad=self.use_square_pad,
+                                    return_top2=True,
+                                )
 
-                        if class_name is not None:
-                            final_class = class_name
-                            label = f"{class_name} {score:.2f}"
-                        else:
-                            final_class = yolo_class
-                            label = f"{yolo_class} {yolo_score:.2f}"
+                                final_class, label = resolve_detection_label(
+                                    class_name,
+                                    score,
+                                    alt_class,
+                                    alt_score,
+                                    yolo_class,
+                                    yolo_score,
+                                    self.cls_confidence,
+                                    is_single_class_yolo,
+                                )
+                                frame_detections.append((bbox, final_class, label))
+                                classified_bboxes.append(bbox)
 
-                        draw_detection_box(
-                            annotated,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
+                    smoothed = self.tracker.update(frame_detections)
+
+                    # Record classification frame for newly or re-classified tracks
+                    for bbox in classified_bboxes:
+                        for tid, tr in self.tracker.tracks.items():
+                            if tr["bbox"] == bbox and tr["missed"] == 0:
+                                self.track_last_classified[tid] = self.frame_count
+                                break
+
+                    # Prune stale entries matching removed tracks
+                    for tid in list(self.track_last_classified.keys()):
+                        if tid not in self.tracker.tracks:
+                            del self.track_last_classified[tid]
+
+                    self.last_results = [
+                        (
+                            (x1, y1, x2, y2),
                             label,
-                            color=CLASS_COLORS.get(final_class, (34, 197, 94))
+                            CLASS_COLORS.get(final_class, (34, 197, 94)),
                         )
+                        for (x1, y1, x2, y2), final_class, label in smoothed
+                    ]
+                finally:
+                    model_lock.release()
+
+            annotated = image.copy()
+            self._draw_last_results(annotated)
 
             return av.VideoFrame.from_ndarray(
                 annotated,
@@ -378,10 +588,20 @@ confidence = st.sidebar.slider(
     step=0.05
 )
 
+cls_confidence = st.sidebar.slider(
+    "Classifier Confidence Threshold",
+    min_value=0.20,
+    max_value=0.95,
+    value=0.60,
+    step=0.05
+)
+
 st.sidebar.info(
     "YOLOv8 detects objects. "
     "MobileNetV3 classifies each detected crop."
 )
+
+fps_placeholder = st.sidebar.empty()
 
 
 # ==========================================
@@ -435,6 +655,7 @@ tab1, tab2 = st.tabs([
 with tab1:
 
     st.header("Waste Detection and Classification")
+    st.caption("Tip: Upload mode works best with one object per photo.")
 
     uploaded_file = st.file_uploader(
         "Upload a waste image",
@@ -457,7 +678,7 @@ with tab1:
 
             st.image(
                 image,
-                use_container_width=True
+                width="stretch"
             )
 
         if st.button(
@@ -539,12 +760,16 @@ with tab1:
                                 return_top2=True
                             )
 
-                            if mobile_class is not None:
-                                final_class = mobile_class
-                                label = f"{mobile_class} {mobile_score:.2f}"
-                            else:
-                                final_class = yolo_class
-                                label = f"{yolo_class} {yolo_score:.2f}"
+                            final_class, label = resolve_detection_label(
+                                mobile_class,
+                                mobile_score,
+                                alt_class,
+                                alt_score,
+                                yolo_class,
+                                yolo_score,
+                                cls_confidence,
+                                len(model.names) == 1,
+                            )
 
                             draw_detection_box(
                                 annotated,
@@ -558,7 +783,7 @@ with tab1:
 
                             predictions.append({
                                 "Object": index + 1,
-                                "Final class (MobileNet)": mobile_class,
+                                "Final class (MobileNet)": final_class,
                                 "Confidence": round(mobile_score, 3),
                                 "2nd choice": f"{alt_class} ({alt_score:.2f})" if alt_class else "-",
                                 "YOLO class": yolo_class,
@@ -614,7 +839,7 @@ with tab1:
                         annotated,
                         cv2.COLOR_BGR2RGB
                     ),
-                    use_container_width=True
+                    width="stretch"
                 )
 
             st.divider()
@@ -625,7 +850,7 @@ with tab1:
 
                 st.dataframe(
                     predictions,
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True
                 )
 
@@ -718,11 +943,12 @@ with tab2:
             image_transform=image_transform,
             device=device,
             use_square_pad=use_square_pad,
-            confidence=confidence
+            confidence=confidence,
+            cls_confidence=cls_confidence
         ),
 
         media_stream_constraints={
-            "video": True,
+            "video": {"width": 640, "height": 480, "frameRate": {"max": 15}},
             "audio": False
         },
 
@@ -734,9 +960,14 @@ with tab2:
         st.success(
             "Live detection and classification are running!"
         )
+        if ctx.video_processor is not None:
+            fps_placeholder.metric("Webcam FPS", f"{ctx.video_processor.fps:.1f}")
+        else:
+            fps_placeholder.caption("Webcam FPS: —")
 
     else:
 
+        fps_placeholder.caption("Webcam FPS: —")
         st.caption(
             "Click START to activate your webcam. "
             "Click STOP to end detection."

@@ -10,7 +10,8 @@ Why single-class "Waste" detector + MobileNetV3 classifier works much better:
      fine-tuned on TrashNet + RealWaste + TACO real-world crops.
 
 Local preparation (run once before uploading the zip to Colab):
-  python convert_taco_to_yolo.py --single-class --output-dir dataset/TACO_YOLO_1C
+  Single-class ("Waste"): python convert_taco_to_yolo.py --single-class --output-dir dataset/TACO_YOLO_1C
+  Multi-class (7 classes): python convert_taco_to_yolo.py --output-dir dataset/TACO_YOLO
 
 Colab usage:
   !pip install -q ultralytics

@@ -1,48 +1,41 @@
-"""
-Fine-tune MobileNetV3-Small on BOTH:
-  1) Clean single-object datasets: dataset/Classification (TrashNet + RealWaste)
-  2) Real-world littered trash crops: dataset/TACO (strictly matching TACO_YOLO train/val split)
+"""Fine-tune MobileNetV3-Large (or EfficientNet-B0) on EcoSort dataset.
 
-Fixes:
-  - Domain shift (19.7% -> much higher on real-world TACO crops while keeping high TrashNet/RealWaste accuracy)
-  - EXIF rotation mismatch on TACO images (ImageOps.exif_transpose)
-  - Aspect-ratio distortion (square letterbox padding instead of stretching)
-  - Class & domain imbalance (sqrt-inverse balanced WeightedRandomSampler)
-  - Food waste correctly mapped to Organic (not Other)
+Reads:
+  - Train/Val from --data-dir (default: dataset/Classification_v2, which combines
+    deduplicated TrashNet + RealWaste + optional Webcam + TACO train/val crops).
+  - Held-out real-world test set from --realtest-dir (default: dataset/RealTest).
+
+Features:
+  - Architectures: mobilenet_v3_large (default) or efficientnet_b0 (--arch)
+  - Optional backbone freeze for first N epochs (--freeze-epochs 2), then full fine-tuning
+  - PadToSquare(fill=(114, 114, 114)) in BOTH train and val/test transforms
+  - Strong train augmentations + RandomErasing(p=0.25)
+  - Class-weighted CrossEntropyLoss(label_smoothing=0.1) + WeightedRandomSampler when imbalanced
+  - CosineAnnealingLR + Early stopping on validation macro-F1
+  - Evaluates on val and RealTest with classification_report & confusion_matrix.png
 """
 
-import json
+import argparse
+from collections import Counter
+from pathlib import Path
 import random
 import shutil
 import time
-from collections import Counter
-from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image, ImageOps
+from sklearn.metrics import classification_report, confusion_matrix, f1_score
 import torch
 import torch.nn as nn
-from PIL import Image, ImageOps
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import models, transforms
 
-# ==========================================
-# CONFIG
-# ==========================================
 SEED = 42
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-
-BASE_DIR = Path(__file__).resolve().parent
-CLS_DIR = BASE_DIR / "dataset" / "Classification"
-TACO_DIR = BASE_DIR / "dataset" / "TACO" / "data"
-TACO_JSON = TACO_DIR / "annotations.json"
-TACO_YOLO_TRAIN = BASE_DIR / "dataset" / "TACO_YOLO" / "images" / "train"
-TACO_YOLO_VAL = BASE_DIR / "dataset" / "TACO_YOLO" / "images" / "val"
-
-PREV_WEIGHTS = BASE_DIR / "weights" / "mobilenetv3_best.pth"
-BACKUP_WEIGHTS = BASE_DIR / "weights" / "mobilenetv3_prev.pth"
-OUT_WEIGHTS = BASE_DIR / "weights" / "mobilenetv3_best.pth"
+IMG_EXTS = {".jpg", ".jpeg", ".png"}
+IMG_SIZE = 224
 
 CLASSES = [
     "Cardboard",
@@ -56,87 +49,16 @@ CLASSES = [
 ]
 CLASS_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
 
-TACO_TO_CLASS = {
-    # Plastic
-    "Other plastic bottle": "Plastic",
-    "Clear plastic bottle": "Plastic",
-    "Plastic bottle cap": "Plastic",
-    "Other plastic cup": "Plastic",
-    "Disposable plastic cup": "Plastic",
-    "Foam cup": "Plastic",
-    "Plastic lid": "Plastic",
-    "Other plastic": "Plastic",
-    "Plastic film": "Plastic",
-    "Six pack rings": "Plastic",
-    "Garbage bag": "Plastic",
-    "Other plastic wrapper": "Plastic",
-    "Single-use carrier bag": "Plastic",
-    "Polypropylene bag": "Plastic",
-    "Crisp packet": "Plastic",
-    "Spread tub": "Plastic",
-    "Tupperware": "Plastic",
-    "Disposable food container": "Plastic",
-    "Foam food container": "Plastic",
-    "Other plastic container": "Plastic",
-    "Plastic glooves": "Plastic",
-    "Plastic utensils": "Plastic",
-    "Squeezable tube": "Plastic",
-    "Plastic straw": "Plastic",
-    "Styrofoam piece": "Plastic",
-    # Paper
-    "Magazine paper": "Paper",
-    "Tissues": "Paper",
-    "Wrapping paper": "Paper",
-    "Normal paper": "Paper",
-    "Paper bag": "Paper",
-    "Plastified paper bag": "Paper",
-    "Paper cup": "Paper",
-    "Paper straw": "Paper",
-    # Cardboard
-    "Toilet tube": "Cardboard",
-    "Other carton": "Cardboard",
-    "Egg carton": "Cardboard",
-    "Drink carton": "Cardboard",
-    "Corrugated carton": "Cardboard",
-    "Meal carton": "Cardboard",
-    "Pizza box": "Cardboard",
-    # Metal
-    "Aluminium foil": "Metal",
-    "Metal bottle cap": "Metal",
-    "Food Can": "Metal",
-    "Aerosol": "Metal",
-    "Drink can": "Metal",
-    "Metal lid": "Metal",
-    "Pop tab": "Metal",
-    "Scrap metal": "Metal",
-    # Glass
-    "Glass bottle": "Glass",
-    "Broken glass": "Glass",
-    "Glass cup": "Glass",
-    "Glass jar": "Glass",
-    # Organic (fixed: previously lumped into Other!)
-    "Food waste": "Organic",
-    # Other
-    "Battery": "Other",
-    "Aluminium blister pack": "Other",
-    "Carded blister pack": "Other",
-    "Rope & strings": "Other",
-    "Shoe": "Other",
-    "Cigarette": "Other",
-}
 
-IMG_EXTS = {".jpg", ".jpeg", ".png"}
-IMG_SIZE = 224
-MIN_TACO_CROP_PX = 40
-BATCH_SIZE = 64
-EPOCHS = 8
-LR_HEAD = 6e-4
-LR_BACKBONE = 1.5e-4
-WEIGHT_DECAY = 1e-4
-SAMPLES_PER_EPOCH = 6400  # Fast on CPU while seeing balanced studio + real-world trash
+def set_seed(seed: int = SEED) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def pad_to_square(image: Image.Image, fill=(114, 114, 114)) -> Image.Image:
+def pad_to_square(image: Image.Image, fill: tuple[int, int, int] = (114, 114, 114)) -> Image.Image:
     w, h = image.size
     if w == h:
         return image
@@ -146,290 +68,218 @@ def pad_to_square(image: Image.Image, fill=(114, 114, 114)) -> Image.Image:
     return canvas
 
 
-def extract_taco_crops(cache_dir: Path):
-    """Pre-extract EXIF-corrected TACO crops into cache_dir/{train,val}/{class} once."""
-    marker = cache_dir / ".done_v1"
-    if marker.exists():
-        print(f"Using cached TACO crops from {cache_dir}")
-        return
+class PadToSquare:
+    def __init__(self, fill: tuple[int, int, int] = (114, 114, 114)):
+        self.fill = fill
 
-    if cache_dir.exists():
-        shutil.rmtree(cache_dir)
-
-    train_stems = {p.name for p in TACO_YOLO_TRAIN.iterdir() if p.is_file()}
-    val_stems = {p.name for p in TACO_YOLO_VAL.iterdir() if p.is_file()}
-
-    with open(TACO_JSON, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    cats = {c["id"]: c["name"] for c in data["categories"]}
-    imgs = {im["id"]: im for im in data["images"]}
-
-    anns_by_img = {}
-    for ann in data["annotations"]:
-        cat_name = cats.get(ann["category_id"])
-        cls_name = TACO_TO_CLASS.get(cat_name)
-        if cls_name is None:
-            continue
-        anns_by_img.setdefault(ann["image_id"], []).append((cls_name, ann["bbox"]))
-
-    counts = Counter()
-    for img_id, anns in anns_by_img.items():
-        img_info = imgs[img_id]
-        rel_name = img_info["file_name"]
-        flat_name = rel_name.replace("/", "_").replace("\\", "_")
-        if flat_name in train_stems:
-            split = "train"
-        elif flat_name in val_stems:
-            split = "val"
-        else:
-            continue
-
-        img_path = TACO_DIR / rel_name
-        if not img_path.exists():
-            continue
-
-        im = ImageOps.exif_transpose(Image.open(img_path)).convert("RGB")
-        w, h = im.size
-        jw, jh = img_info["width"], img_info["height"]
-        sx = w / jw if jw else 1.0
-        sy = h / jh if jh else 1.0
-
-        for idx, (cls_name, bbox) in enumerate(anns):
-            x, y, bw, bh = bbox
-            x1 = x * sx
-            y1 = y * sy
-            x2 = (x + bw) * sx
-            y2 = (y + bh) * sy
-            box_w = x2 - x1
-            box_h = y2 - y1
-            if box_w < MIN_TACO_CROP_PX or box_h < MIN_TACO_CROP_PX:
-                continue
-
-            # Small context margin (6%) helps distinguish material & object silhouette
-            mx = box_w * 0.06
-            my = box_h * 0.06
-            cx1 = max(0, int(x1 - mx))
-            cy1 = max(0, int(y1 - my))
-            cx2 = min(w, int(x2 + mx))
-            cy2 = min(h, int(y2 + my))
-            if cx2 - cx1 < MIN_TACO_CROP_PX or cy2 - cy1 < MIN_TACO_CROP_PX:
-                continue
-
-            crop = im.crop((cx1, cy1, cx2, cy2))
-            crop = pad_to_square(crop)
-            # Downscale large crops to keep disk & DataLoader super fast
-            if max(crop.size) > 320:
-                crop = crop.resize((320, 320), Image.Resampling.BILINEAR)
-
-            out_dir = cache_dir / split / cls_name
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / f"{Path(flat_name).stem}_{idx}.jpg"
-            crop.save(out_path, quality=92)
-            counts[(split, cls_name)] += 1
-
-    marker.write_text("ok", encoding="utf-8")
-    print("Extracted TACO crops:")
-    for split in ["train", "val"]:
-        row = {c: counts[(split, c)] for c in CLASSES if counts[(split, c)] > 0}
-        print(f"  {split}: {row} (total={sum(row.values())})")
+    def __call__(self, img: Image.Image) -> Image.Image:
+        return pad_to_square(img, fill=self.fill)
 
 
-class TrashDataset(Dataset):
-    def __init__(self, samples, transform):
-        # samples: list of (path, class_idx, domain_id)  domain_id: 0=studio, 1=taco
+class FolderDataset(Dataset):
+    def __init__(self, samples: list[tuple[Path, int]], transform):
         self.samples = samples
         self.transform = transform
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx):
-        path, label, _ = self.samples[idx]
-        im = Image.open(path).convert("RGB")
-        im = pad_to_square(im)
+    def __getitem__(self, idx: int):
+        path, label = self.samples[idx]
+        with Image.open(path) as raw:
+            im = ImageOps.exif_transpose(raw).convert("RGB")
         return self.transform(im), label
 
 
-def gather_samples(root: Path, domain_id: int):
-    items = []
+def gather_samples(root: Path) -> list[tuple[Path, int]]:
+    items: list[tuple[Path, int]] = []
     for cls_name in CLASSES:
         folder = root / cls_name
         if not folder.exists():
             continue
         cls_idx = CLASS_TO_IDX[cls_name]
-        for p in folder.iterdir():
+        for p in sorted(folder.iterdir()):
             if p.is_file() and p.suffix.lower() in IMG_EXTS:
-                items.append((p, cls_idx, domain_id))
+                items.append((p, cls_idx))
     return items
 
 
+def build_model(arch: str, num_classes: int, pretrained: bool = True) -> nn.Module:
+    if arch == "mobilenet_v3_large":
+        weights = models.MobileNet_V3_Large_Weights.DEFAULT if pretrained else None
+        model = models.mobilenet_v3_large(weights=weights)
+        model.classifier[3] = nn.Linear(model.classifier[3].in_features, num_classes)
+        return model
+    if arch == "mobilenet_v3_small":
+        weights = models.MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
+        model = models.mobilenet_v3_small(weights=weights)
+        model.classifier[3] = nn.Linear(model.classifier[3].in_features, num_classes)
+        return model
+    if arch == "efficientnet_b0":
+        weights = models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
+        model = models.efficientnet_b0(weights=weights)
+        model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
+        return model
+    raise ValueError(f"Unsupported architecture: {arch}")
+
+
+def set_backbone_trainable(model: nn.Module, trainable: bool) -> None:
+    for p in model.features.parameters():
+        p.requires_grad = trainable
+    for p in model.classifier.parameters():
+        p.requires_grad = True
+
+
 @torch.inference_mode()
-def evaluate(model, loader, num_classes=8):
+def predict_all(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[np.ndarray, np.ndarray]:
     model.eval()
-    correct = 0
-    total = 0
-    per_cls_ok = Counter()
-    per_cls_tot = Counter()
+    ys, preds = [], []
     for x, y in loader:
+        x = x.to(device)
         logits = model(x)
-        preds = logits.argmax(dim=1)
-        correct += (preds == y).sum().item()
-        total += y.size(0)
-        for yi, pi in zip(y.tolist(), preds.tolist()):
-            per_cls_tot[yi] += 1
-            if yi == pi:
-                per_cls_ok[yi] += 1
-    acc = correct / max(1, total)
-    bal_accs = [
-        per_cls_ok[c] / per_cls_tot[c]
-        for c in range(num_classes)
-        if per_cls_tot[c] > 0
-    ]
-    bal_acc = float(np.mean(bal_accs)) if bal_accs else 0.0
-    per_cls = {
-        CLASSES[c]: f"{per_cls_ok[c]}/{per_cls_tot[c]} ({100*per_cls_ok[c]/per_cls_tot[c]:.1f}%)"
-        for c in range(num_classes)
-        if per_cls_tot[c] > 0
-    }
-    return acc, bal_acc, per_cls
+        p = logits.argmax(dim=1).cpu().numpy()
+        ys.append(y.numpy())
+        preds.append(p)
+    return np.concatenate(ys), np.concatenate(preds)
 
 
-def main():
-    torch.set_num_threads(min(8, torch.get_num_threads()))
-    t_start = time.time()
-
-    taco_cache = BASE_DIR / "dataset" / "TACO_crops"
-    extract_taco_crops(taco_cache)
-
-    studio_train = gather_samples(CLS_DIR / "train", 0)
-    studio_val = gather_samples(CLS_DIR / "val", 0)
-    taco_train = gather_samples(taco_cache / "train", 1)
-    taco_val = gather_samples(taco_cache / "val", 1)
-
-    train_samples = studio_train + taco_train
-    print(
-        f"\nTrain samples: studio={len(studio_train)}, taco={len(taco_train)}, total={len(train_samples)}"
+def save_confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray, out_path: Path, title: str) -> None:
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(CLASSES))))
+    fig, ax = plt.subplots(figsize=(9, 7))
+    im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
+    ax.figure.colorbar(im, ax=ax)
+    ax.set(
+        xticks=np.arange(len(CLASSES)),
+        yticks=np.arange(len(CLASSES)),
+        xticklabels=CLASSES,
+        yticklabels=CLASSES,
+        title=title,
+        ylabel="True label",
+        xlabel="Predicted label",
     )
-    print(f"Val samples  : studio={len(studio_val)}, taco={len(taco_val)}")
+    plt.setp(ax.get_xticklabels(), rotation=45, ha="right", rotation_mode="anchor")
 
-    # Balance both classes AND domains (~50% studio / ~50% real-world TACO)
-    dom_cls_counts = Counter((d, y) for _, y, d in train_samples)
-    studio_classes = len({y for _, y, d in train_samples if d == 0})
-    taco_classes = len({y for _, y, d in train_samples if d == 1})
+    thresh = cm.max() / 2.0 if cm.size else 0.0
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax.text(
+                j, i, format(cm[i, j], "d"),
+                ha="center", va="center",
+                color="white" if cm[i, j] > thresh else "black",
+            )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
 
-    weights = []
-    for _, y, d in train_samples:
-        c = dom_cls_counts[(d, y)]
-        if d == 0:
-            # 50% total probability mass across studio classes
-            w = 0.50 / (studio_classes * c)
-        else:
-            # 50% total probability mass across TACO classes (capped mildly so tiny classes don't explode)
-            w = 0.50 / (taco_classes * max(c, 15))
-        weights.append(w)
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Fine-tune EcoSort classifier.")
+    parser.add_argument("--arch", choices=["mobilenet_v3_large", "mobilenet_v3_small", "efficientnet_b0"], default="mobilenet_v3_large")
+    parser.add_argument("--data-dir", type=Path, default=Path("dataset/Classification_v2"))
+    parser.add_argument("--realtest-dir", type=Path, default=Path("dataset/RealTest"))
+    parser.add_argument("--out-weights", type=Path, default=Path("weights/mobilenetv3_best.pth"))
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--freeze-epochs", type=int, default=2, help="Freeze backbone for first N epochs")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--patience", type=int, default=5, help="Early stopping patience on val macro-F1")
+    parser.add_argument("--cm-out", type=Path, default=Path("confusion_matrix.png"))
+    args = parser.parse_args()
+
+    set_seed()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(min(8, torch.get_num_threads()))
+
+    train_samples = gather_samples(args.data_dir / "train")
+    val_samples = gather_samples(args.data_dir / "val")
+    realtest_samples = gather_samples(args.realtest_dir) if args.realtest_dir.exists() else []
+
+    if not train_samples or not val_samples:
+        raise RuntimeError(
+            f"Missing train/val samples in {args.data_dir}. "
+            "Run prepare_classification_dataset.py and make_taco_crops.py first."
+        )
+
+    print(f"Device: {device} | Arch: {args.arch}")
+    print(f"Samples -> train={len(train_samples)}, val={len(val_samples)}, RealTest={len(realtest_samples)}")
+
+    # Compute class counts and weights
+    train_counts = Counter(y for _, y in train_samples)
+    counts_arr = np.array([max(1, train_counts[i]) for i in range(len(CLASSES))], dtype=np.float32)
+    imbalance_ratio = float(counts_arr.max() / counts_arr.min())
+    print("Train class counts:", {CLASSES[i]: int(train_counts[i]) for i in range(len(CLASSES))})
+    print(f"Class imbalance ratio (max/min): {imbalance_ratio:.2f}x")
+
+    # Inverse-frequency class weights normalized to mean 1.0
+    cls_weights = counts_arr.sum() / (len(CLASSES) * counts_arr)
+    cls_weights = cls_weights / cls_weights.mean()
+    cls_weights_tensor = torch.tensor(cls_weights, dtype=torch.float32, device=device)
 
     train_tf = transforms.Compose([
-        transforms.RandomResizedCrop(
-            IMG_SIZE, scale=(0.75, 1.0), ratio=(0.85, 1.15)
-        ),
+        PadToSquare(fill=(114, 114, 114)),
+        transforms.RandomResizedCrop(IMG_SIZE, scale=(0.5, 1.0)),
         transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomRotation(degrees=20),
-        transforms.ColorJitter(
-            brightness=0.35, contrast=0.35, saturation=0.30, hue=0.05
-        ),
-        transforms.RandomApply([transforms.GaussianBlur(kernel_size=3)], p=0.15),
+        transforms.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.4, hue=0.1),
+        transforms.RandomGrayscale(p=0.1),
+        transforms.RandomApply([transforms.GaussianBlur(kernel_size=3)], p=0.2),
         transforms.ToTensor(),
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        transforms.RandomErasing(p=0.25),
     ])
 
     val_tf = transforms.Compose([
+        PadToSquare(fill=(114, 114, 114)),
         transforms.Resize((IMG_SIZE, IMG_SIZE)),
         transforms.ToTensor(),
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
 
-    sampler = WeightedRandomSampler(
-        weights=weights, num_samples=SAMPLES_PER_EPOCH, replacement=True
-    )
-    train_loader = DataLoader(
-        TrashDataset(train_samples, train_tf),
-        batch_size=BATCH_SIZE,
-        sampler=sampler,
-        num_workers=0,
-    )
-    studio_val_loader = DataLoader(
-        TrashDataset(studio_val, val_tf),
-        batch_size=64,
-        shuffle=False,
-        num_workers=0,
-    )
-    taco_val_loader = DataLoader(
-        TrashDataset(taco_val, val_tf),
-        batch_size=64,
-        shuffle=False,
-        num_workers=0,
+    if imbalance_ratio > 2.0:
+        print("Using WeightedRandomSampler due to class imbalance.")
+        sample_weights = [1.0 / np.sqrt(train_counts[y]) for _, y in train_samples]
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_samples), replacement=True)
+        train_loader = DataLoader(FolderDataset(train_samples, train_tf), batch_size=args.batch_size, sampler=sampler, num_workers=0)
+    else:
+        train_loader = DataLoader(FolderDataset(train_samples, train_tf), batch_size=args.batch_size, shuffle=True, num_workers=0)
+
+    val_loader = DataLoader(FolderDataset(val_samples, val_tf), batch_size=64, shuffle=False, num_workers=0)
+    realtest_loader = (
+        DataLoader(FolderDataset(realtest_samples, val_tf), batch_size=64, shuffle=False, num_workers=0)
+        if realtest_samples else None
     )
 
-    # Backup original weights before modifying anything
-    if PREV_WEIGHTS.exists() and not BACKUP_WEIGHTS.exists():
-        shutil.copy2(PREV_WEIGHTS, BACKUP_WEIGHTS)
-        print(f"Backed up previous weights to {BACKUP_WEIGHTS}")
+    model = build_model(args.arch, len(CLASSES), pretrained=True).to(device)
+    criterion = nn.CrossEntropyLoss(weight=cls_weights_tensor, label_smoothing=0.1)
 
-    src_ckpt = BACKUP_WEIGHTS if BACKUP_WEIGHTS.exists() else PREV_WEIGHTS
-    ckpt = torch.load(src_ckpt, map_location="cpu", weights_only=True)
-    model = models.mobilenet_v3_small(weights=None)
-    model.classifier[3] = nn.Linear(
-        model.classifier[3].in_features, len(CLASSES)
-    )
-    model.load_state_dict(ckpt["model_state_dict"])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
-    # Baseline evaluation (with square padding)
-    print("\n=== BASELINE (previous model, square-padded) ===")
-    s_acc, s_bal, s_pc = evaluate(model, studio_val_loader)
-    t_acc, t_bal, t_pc = evaluate(model, taco_val_loader)
-    print(f"Studio val: acc={100*s_acc:.1f}%, bal_acc={100*s_bal:.1f}%")
-    print(f"TACO   val: acc={100*t_acc:.1f}%, bal_acc={100*t_bal:.1f}% | {t_pc}")
+    if args.freeze_epochs > 0:
+        set_backbone_trainable(model, False)
+        print(f"Backbone frozen for first {args.freeze_epochs} epoch(s).")
 
-    # Fine-tune last 4 stages of backbone + classifier head
-    for p in model.parameters():
-        p.requires_grad = False
-    for layer in model.features[8:]:
-        for p in layer.parameters():
-            p.requires_grad = True
-    for p in model.classifier.parameters():
-        p.requires_grad = True
-
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f"\nTrainable params: {trainable:,} / {total_params:,}")
-
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": model.features[8:].parameters(), "lr": LR_BACKBONE},
-            {"params": model.classifier.parameters(), "lr": LR_HEAD},
-        ],
-        weight_decay=WEIGHT_DECAY,
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=EPOCHS, eta_min=1e-5
-    )
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
-
-    best_score = -1.0
+    best_f1 = -1.0
+    best_acc = 0.0
     best_state = None
-    best_metrics = {}
+    best_epoch = 0
+    epochs_no_improve = 0
 
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, args.epochs + 1):
+        if args.freeze_epochs > 0 and epoch == args.freeze_epochs + 1:
+            set_backbone_trainable(model, True)
+            print("Unfroze all backbone layers for full fine-tuning.")
+
         t0 = time.time()
         model.train()
-        # Keep frozen BatchNorm layers in eval mode so running stats stay stable
-        for layer in model.features[:8]:
-            layer.eval()
+        if args.freeze_epochs > 0 and epoch <= args.freeze_epochs:
+            model.features.eval()
 
         running_loss = 0.0
         n_batches = 0
         for x, y in train_loader:
+            x, y = x.to(device), y.to(device)
             optimizer.zero_grad(set_to_none=True)
             out = model(x)
             loss = criterion(out, y)
@@ -442,58 +292,89 @@ def main():
         scheduler.step()
         avg_loss = running_loss / max(1, n_batches)
 
-        s_acc, s_bal, s_pc = evaluate(model, studio_val_loader)
-        t_acc, t_bal, t_pc = evaluate(model, taco_val_loader)
-
-        # Combined objective: strong on BOTH studio single-object AND real-world TACO crops
-        combo = 0.45 * s_bal + 0.55 * t_bal
+        y_val, p_val = predict_all(model, val_loader, device)
+        val_acc = float((y_val == p_val).mean())
+        val_f1 = float(f1_score(y_val, p_val, average="macro"))
         dt = time.time() - t0
+
         print(
-            f"Epoch {epoch}/{EPOCHS} ({dt:.1f}s) | loss={avg_loss:.4f} | "
-            f"Studio acc={100*s_acc:.1f}% (bal {100*s_bal:.1f}%) | "
-            f"TACO acc={100*t_acc:.1f}% (bal {100*t_bal:.1f}%) | "
-            f"combo={100*combo:.1f}%",
+            f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s) | loss={avg_loss:.4f} | "
+            f"val_acc={100*val_acc:.2f}% | val_macro_f1={100*val_f1:.2f}%",
             flush=True,
         )
 
-        if combo > best_score:
-            best_score = combo
+        if val_f1 > best_f1:
+            best_f1 = val_f1
+            best_acc = val_acc
+            best_epoch = epoch
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-            best_metrics = {
-                "studio_acc": s_acc,
-                "studio_bal_acc": s_bal,
-                "studio_per_class": s_pc,
-                "taco_acc": t_acc,
-                "taco_bal_acc": t_bal,
-                "taco_per_class": t_pc,
-                "combo_score": combo,
-                "best_epoch": epoch,
-            }
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
+            if epochs_no_improve >= args.patience:
+                print(f"Early stopping at epoch {epoch} (no val macro-F1 improvement for {args.patience} epochs).")
+                break
+
+    # Backup existing weights if saving to default path and no backup exists yet
+    args.out_weights.parent.mkdir(parents=True, exist_ok=True)
+    backup_path = args.out_weights.with_name("mobilenetv3_prev.pth")
+    if args.out_weights.exists() and not backup_path.exists():
+        shutil.copy2(args.out_weights, backup_path)
+        print(f"Backed up previous weights to {backup_path}")
 
     torch.save(
         {
             "model_state_dict": best_state,
+            "arch": args.arch,
             "classes": CLASSES,
             "class_to_idx": CLASS_TO_IDX,
-            "best_accuracy": best_metrics["studio_acc"],
+            "best_accuracy": best_acc,
+            "best_macro_f1": best_f1,
+            "best_epoch": best_epoch,
             "pad_to_square": True,
-            "metrics": best_metrics,
         },
-        OUT_WEIGHTS,
+        args.out_weights,
     )
+    print(f"\nSaved best checkpoint (epoch {best_epoch}, val macro-F1={100*best_f1:.2f}%) to {args.out_weights}")
 
-    print("\n=== BEST MODEL SAVED ===")
-    print(f"Path: {OUT_WEIGHTS}")
-    print(f"Best epoch: {best_metrics['best_epoch']}")
-    print(
-        f"Studio val: acc={100*best_metrics['studio_acc']:.1f}%, bal={100*best_metrics['studio_bal_acc']:.1f}%"
-    )
-    print(f"  {best_metrics['studio_per_class']}")
-    print(
-        f"TACO   val: acc={100*best_metrics['taco_acc']:.1f}%, bal={100*best_metrics['taco_bal_acc']:.1f}%"
-    )
-    print(f"  {best_metrics['taco_per_class']}")
-    print(f"Total time: {(time.time() - t_start)/60:.1f} min")
+    # Load best weights for final evaluation
+    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+    labels = list(range(len(CLASSES)))
+
+    def print_glass_paper_confusion(cm: np.ndarray, split_name: str) -> None:
+        if "Glass" in CLASS_TO_IDX and "Paper" in CLASS_TO_IDX:
+            g_idx = CLASS_TO_IDX["Glass"]
+            p_idx = CLASS_TO_IDX["Paper"]
+            g_as_p = int(cm[g_idx, p_idx])
+            p_as_g = int(cm[p_idx, g_idx])
+            print(
+                f"{split_name} Glass <-> Paper confusion: "
+                f"Glass->Paper={g_as_p}, Paper->Glass={p_as_g}, Total={g_as_p + p_as_g}"
+            )
+
+    print("\n=== VALIDATION REPORT ===")
+    y_val, p_val = predict_all(model, val_loader, device)
+    print(classification_report(y_val, p_val, labels=labels, target_names=CLASSES, digits=3, zero_division=0))
+    cm_val = confusion_matrix(y_val, p_val, labels=labels)
+    print("Validation Confusion Matrix:\n", cm_val)
+    print_glass_paper_confusion(cm_val, "Validation")
+    val_cm_out = args.cm_out.with_name(f"{args.cm_out.stem}_val{args.cm_out.suffix}")
+    save_confusion_matrix(y_val, p_val, val_cm_out, f"Validation Confusion Matrix ({args.arch})")
+    print(f"Saved validation confusion matrix to {val_cm_out}")
+
+    if realtest_loader is not None:
+        print("\n=== REALTEST (HELD-OUT TACO) REPORT ===")
+        y_rt, p_rt = predict_all(model, realtest_loader, device)
+        print(classification_report(y_rt, p_rt, labels=labels, target_names=CLASSES, digits=3, zero_division=0))
+        cm_rt = confusion_matrix(y_rt, p_rt, labels=labels)
+        print("RealTest Confusion Matrix:\n", cm_rt)
+        print_glass_paper_confusion(cm_rt, "RealTest")
+        save_confusion_matrix(y_rt, p_rt, args.cm_out, f"RealTest Confusion Matrix ({args.arch})")
+        print(f"Saved RealTest confusion matrix to {args.cm_out}")
+    else:
+        save_confusion_matrix(y_val, p_val, args.cm_out, f"Validation Confusion Matrix ({args.arch})")
+        print(f"Saved validation confusion matrix to {args.cm_out}")
 
 
 if __name__ == "__main__":

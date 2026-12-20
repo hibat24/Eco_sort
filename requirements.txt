@@ -6,3 +6,6 @@ opencv-python-headless
 av
 torch
 torchvision
+imagehash
+scikit-learn
+matplotlib
