@@ -1,14 +1,13 @@
 
 from pathlib import Path
 from collections import Counter, deque
-from functools import partial
+from datetime import datetime
+import tempfile
 import threading
-import time
 
 import streamlit as st
-import streamlit_webrtc as webrtc
-import av
 import cv2
+import imageio
 import numpy as np
 import torch
 import torch.nn as nn
@@ -31,12 +30,9 @@ st.set_page_config(
 BASE_DIR = Path(__file__).resolve().parent
 
 YOLO_PATH = BASE_DIR / "weights" / "ecosort_best.pt"
-MOBILENET_PATH = BASE_DIR / "weights" / "mobilenetv3_best.pth"
+MOBILENET_PATH = BASE_DIR / "weights" / "mobilenetv3_small_best.pth"
 
 model_lock = threading.Lock()
-
-INFERENCE_EVERY = 4
-CLASSIFY_EVERY = 8
 
 
 @st.cache_resource
@@ -356,204 +352,331 @@ def draw_detection_box(image_bgr, x1, y1, x2, y2, label, color=(34, 197, 94)):
 
 
 # ==========================================
-# 5. VIDEO PROCESSOR
+# 5. IMAGE & VIDEO HELPERS
 # ==========================================
 
-class WasteVideoProcessor:
+MAX_VIDEO_SECONDS = 60
+MAX_VIDEO_SHORT_SIDE = 1080
+MAX_VIDEO_LONG_SIDE = 1920
+RESIZE_MAX_SIDE = 960
 
-    def __init__(
-        self,
-        model,
-        classifier,
-        classes,
-        image_transform,
-        device,
-        use_square_pad,
-        confidence,
-        cls_confidence=0.60,
-    ):
 
-        self.model = model
-        self.classifier = classifier
-        self.classes = classes
-        self.image_transform = image_transform
-        self.device = device
-        self.use_square_pad = use_square_pad
-        self.confidence = confidence
-        self.cls_confidence = cls_confidence
-        self.tracker = SimpleIoUTracker(iou_threshold=0.3, history_len=7, max_missed=10)
-        self.frame_count = 0
-        self.last_results = []  # list of ((x1, y1, x2, y2), label, color)
-        self.track_last_classified = {}  # track_id -> frame_count when MobileNet last ran
-        self._last_frame_time = None
-        self.fps = 0.0
+def resize_frame_max_side(frame_bgr, max_side: int = RESIZE_MAX_SIDE):
+    """Resize BGR frame so longest side <= max_side and both dims are even for yuv420p."""
+    h, w = frame_bgr.shape[:2]
+    longest = max(h, w)
+    if longest > max_side:
+        scale = max_side / float(longest)
+        new_w = max(2, int(w * scale))
+        new_h = max(2, int(h * scale))
+    else:
+        new_w, new_h = w, h
 
-    def _match_track(self, bbox, used_tids):
-        best_tid = None
-        best_iou = self.tracker.iou_threshold
-        for tid, tr in self.tracker.tracks.items():
-            if tid in used_tids:
-                continue
-            score = self.tracker._iou(bbox, tr["bbox"])
-            if score >= best_iou:
-                best_iou = score
-                best_tid = tid
-        return best_tid
+    # libx264 + yuv420p requires even width and height
+    new_w = max(2, (new_w // 2) * 2)
+    new_h = max(2, (new_h // 2) * 2)
 
-    def _draw_last_results(self, image_bgr):
-        for (x1, y1, x2, y2), label, color in self.last_results:
-            draw_detection_box(image_bgr, x1, y1, x2, y2, label, color=color)
+    if new_w != w or new_h != h:
+        return cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return frame_bgr
 
-    def recv(self, frame):
 
-        now = time.perf_counter()
-        if self._last_frame_time is not None:
-            dt = now - self._last_frame_time
-            if dt > 0:
-                inst_fps = 1.0 / dt
-                self.fps = inst_fps if self.fps == 0.0 else (0.85 * self.fps + 0.15 * inst_fps)
-        self._last_frame_time = now
+def analyze_image(
+    image_pil: Image.Image,
+    model,
+    classifier,
+    classes,
+    image_transform,
+    device,
+    use_square_pad: bool,
+    confidence: float,
+    cls_confidence: float,
+):
+    """Run the single-image YOLO + MobileNetV3 detection and classification pipeline."""
+    image_bgr = cv2.cvtColor(np.array(image_pil), cv2.COLOR_RGB2BGR)
+    h_img, w_img = image_bgr.shape[:2]
+    used_fallback = False
 
-        image = frame.to_ndarray(
-            format="bgr24"
+    with model_lock:
+        results = model.predict(
+            source=image_pil,
+            conf=confidence,
+            iou=0.5,
+            agnostic_nms=True,
+            imgsz=640,
+            verbose=False,
         )
-        self.frame_count += 1
-        should_infer = (self.frame_count % INFERENCE_EVERY == 1)
 
-        try:
+        result = results[0]
+        annotated = image_bgr.copy()
+        predictions = []
 
-            if should_infer and model_lock.acquire(blocking=False):
-                try:
-                    # YOLO detection (agnostic_nms avoids overlapping boxes across classes)
-                    results = self.model.predict(
-                        source=image,
-                        conf=self.confidence,
+        if result.boxes is not None and len(result.boxes) > 0:
+            for index, box in enumerate(result.boxes):
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                yolo_id = int(box.cls.item())
+                yolo_score = float(box.conf.item())
+                yolo_class = model.names[yolo_id]
+
+                pad_x = int((x2 - x1) * 0.05)
+                pad_y = int((y2 - y1) * 0.05)
+                crop = image_bgr[
+                    max(0, y1 - pad_y):min(h_img, y2 + pad_y),
+                    max(0, x1 - pad_x):min(w_img, x2 + pad_x),
+                ]
+
+                mobile_class, mobile_score, alt_class, alt_score = classify_crop(
+                    crop,
+                    classifier,
+                    classes,
+                    image_transform,
+                    device,
+                    use_square_pad=use_square_pad,
+                    return_top2=True,
+                )
+
+                final_class, label = resolve_detection_label(
+                    mobile_class,
+                    mobile_score,
+                    alt_class,
+                    alt_score,
+                    yolo_class,
+                    yolo_score,
+                    cls_confidence,
+                    len(model.names) == 1,
+                )
+
+                draw_detection_box(
+                    annotated,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    label,
+                    color=CLASS_COLORS.get(final_class, (34, 197, 94)),
+                )
+
+                predictions.append({
+                    "Object": index + 1,
+                    "Final class (MobileNet)": final_class,
+                    "Confidence": round(mobile_score, 3),
+                    "2nd choice": f"{alt_class} ({alt_score:.2f})" if alt_class else "-",
+                    "YOLO class": yolo_class,
+                    "YOLO conf": round(yolo_score, 3),
+                    "Bounding Box": (x1, y1, x2, y2),
+                })
+        else:
+            mobile_class, mobile_score, alt_class, alt_score = classify_crop(
+                image_bgr,
+                classifier,
+                classes,
+                image_transform,
+                device,
+                use_square_pad=use_square_pad,
+                return_top2=True,
+            )
+            if mobile_class is not None:
+                used_fallback = True
+                label = f"{mobile_class} {mobile_score:.2f} (full)"
+                draw_detection_box(
+                    annotated,
+                    0,
+                    0,
+                    w_img - 1,
+                    h_img - 1,
+                    label,
+                    color=CLASS_COLORS.get(mobile_class, (34, 197, 94)),
+                )
+                predictions.append({
+                    "Object": 1,
+                    "Final class (MobileNet)": mobile_class,
+                    "Confidence": round(mobile_score, 3),
+                    "2nd choice": f"{alt_class} ({alt_score:.2f})" if alt_class else "-",
+                    "YOLO class": "None",
+                    "YOLO conf": 0.0,
+                    "Bounding Box": (0, 0, w_img, h_img),
+                })
+
+    return annotated, predictions, used_fallback
+
+
+def process_video_file(
+    video_path: Path,
+    model,
+    classifier,
+    classes,
+    image_transform,
+    device,
+    use_square_pad: bool,
+    confidence: float,
+    cls_confidence: float,
+    process_every_n: int,
+    video_imgsz: int,
+    progress_bar,
+    preview_placeholder,
+):
+    """Annotate a video with YOLO + MobileNetV3 + IoU tracking and encode as H.264 MP4."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise ValueError("Could not open the uploaded video file.")
+
+    out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+    out_path = Path(out_tmp.name)
+    out_tmp.close()
+
+    writer = None
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0 or fps > 120:
+            fps = 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+
+        if orig_w > 0 and orig_h > 0:
+            if min(orig_w, orig_h) > MAX_VIDEO_SHORT_SIDE or max(orig_w, orig_h) > MAX_VIDEO_LONG_SIDE:
+                raise ValueError(
+                    f"Video resolution ({orig_w}x{orig_h}) exceeds the maximum allowed 1080p "
+                    f"({MAX_VIDEO_LONG_SIDE}x{MAX_VIDEO_SHORT_SIDE}). Please upload a smaller video."
+                )
+
+        if total_frames > 0:
+            duration_s = total_frames / fps
+            if duration_s > MAX_VIDEO_SECONDS:
+                raise ValueError(
+                    f"Video duration ({duration_s:.1f}s) exceeds the maximum allowed "
+                    f"{MAX_VIDEO_SECONDS} seconds. Please upload a shorter clip."
+                )
+
+        writer = imageio.get_writer(
+            str(out_path),
+            fps=fps,
+            codec="libx264",
+            pixelformat="yuv420p",
+            macro_block_size=1,
+        )
+
+        tracker = SimpleIoUTracker(iou_threshold=0.3, history_len=7, max_missed=10)
+        is_single_class_yolo = len(model.names) == 1
+        last_results = []
+        class_counts = Counter()
+
+        frame_idx = 0
+        processed_count = 0
+
+        while True:
+            ret, frame_bgr = cap.read()
+            if not ret:
+                break
+
+            if frame_idx / fps > MAX_VIDEO_SECONDS:
+                raise ValueError(
+                    f"Video duration exceeds the maximum allowed {MAX_VIDEO_SECONDS} seconds. "
+                    "Please upload a shorter clip."
+                )
+
+            frame_bgr = resize_frame_max_side(frame_bgr, RESIZE_MAX_SIDE)
+            h_img, w_img = frame_bgr.shape[:2]
+
+            if frame_idx % process_every_n == 0:
+                processed_count += 1
+                with model_lock:
+                    results = model.predict(
+                        source=frame_bgr,
+                        conf=confidence,
                         iou=0.5,
                         agnostic_nms=True,
-                        imgsz=320,
-                        max_det=5,
-                        verbose=False
+                        imgsz=video_imgsz,
+                        max_det=10,
+                        verbose=False,
                     )
-
                     result = results[0]
-
-                    # Utiliser YOLO pour la localisation, MobileNet pour le label
-                    is_single_class_yolo = len(self.model.names) == 1
                     frame_detections = []
-                    used_tids = set()
-                    classified_bboxes = []
 
                     if result.boxes is not None:
-
                         for box in result.boxes:
-
-                            x1, y1, x2, y2 = (
-                                box.xyxy[0]
-                                .cpu()
-                                .numpy()
-                                .astype(int)
-                            )
-                            bbox = (x1, y1, x2, y2)
-
+                            x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
                             yolo_id = int(box.cls.item())
                             yolo_score = float(box.conf.item())
-                            yolo_class = self.model.names[yolo_id]
+                            yolo_class = model.names[yolo_id]
 
-                            matched_tid = self._match_track(bbox, used_tids)
-                            reuse_label = False
-                            if matched_tid is not None:
-                                used_tids.add(matched_tid)
-                                tr = self.tracker.tracks[matched_tid]
-                                last_cls_frame = self.track_last_classified.get(
-                                    matched_tid, -CLASSIFY_EVERY
-                                )
-                                if (
-                                    tr["history"]
-                                    and (self.frame_count - last_cls_frame) < CLASSIFY_EVERY
-                                ):
-                                    maj_class = Counter(c for c, _ in tr["history"]).most_common(1)[0][0]
-                                    maj_label = next(
-                                        (lbl for c, lbl in reversed(tr["history"]) if c == maj_class),
-                                        tr["history"][-1][1],
-                                    )
-                                    frame_detections.append((bbox, maj_class, maj_label))
-                                    reuse_label = True
+                            pad_x = int((x2 - x1) * 0.05)
+                            pad_y = int((y2 - y1) * 0.05)
+                            crop = frame_bgr[
+                                max(0, y1 - pad_y):min(h_img, y2 + pad_y),
+                                max(0, x1 - pad_x):min(w_img, x2 + pad_x),
+                            ]
 
-                            if not reuse_label:
-                                # Extraire l'objet avec une légère marge de contexte (5%)
-                                h_img, w_img = image.shape[:2]
-                                pad_x = int((x2 - x1) * 0.05)
-                                pad_y = int((y2 - y1) * 0.05)
-                                crop = image[
-                                    max(0, y1 - pad_y):min(h_img, y2 + pad_y),
-                                    max(0, x1 - pad_x):min(w_img, x2 + pad_x)
-                                ]
+                            mobile_class, mobile_score, alt_class, alt_score = classify_crop(
+                                crop,
+                                classifier,
+                                classes,
+                                image_transform,
+                                device,
+                                use_square_pad=use_square_pad,
+                                return_top2=True,
+                            )
 
-                                # Classification MobileNet (top-2)
-                                class_name, score, alt_class, alt_score = classify_crop(
-                                    crop,
-                                    self.classifier,
-                                    self.classes,
-                                    self.image_transform,
-                                    self.device,
-                                    use_square_pad=self.use_square_pad,
-                                    return_top2=True,
-                                )
+                            final_class, label = resolve_detection_label(
+                                mobile_class,
+                                mobile_score,
+                                alt_class,
+                                alt_score,
+                                yolo_class,
+                                yolo_score,
+                                cls_confidence,
+                                is_single_class_yolo,
+                            )
+                            frame_detections.append(((x1, y1, x2, y2), final_class, label))
 
-                                final_class, label = resolve_detection_label(
-                                    class_name,
-                                    score,
-                                    alt_class,
-                                    alt_score,
-                                    yolo_class,
-                                    yolo_score,
-                                    self.cls_confidence,
-                                    is_single_class_yolo,
-                                )
-                                frame_detections.append((bbox, final_class, label))
-                                classified_bboxes.append(bbox)
+                smoothed = tracker.update(frame_detections)
+                last_results = [
+                    (
+                        (x1, y1, x2, y2),
+                        label,
+                        CLASS_COLORS.get(final_class, (34, 197, 94)),
+                    )
+                    for (x1, y1, x2, y2), final_class, label in smoothed
+                ]
+                for _, final_class, _ in smoothed:
+                    class_counts[final_class] += 1
 
-                    smoothed = self.tracker.update(frame_detections)
+            annotated = frame_bgr.copy()
+            for (x1, y1, x2, y2), label, color in last_results:
+                draw_detection_box(annotated, x1, y1, x2, y2, label, color=color)
 
-                    # Record classification frame for newly or re-classified tracks
-                    for bbox in classified_bboxes:
-                        for tid, tr in self.tracker.tracks.items():
-                            if tr["bbox"] == bbox and tr["missed"] == 0:
-                                self.track_last_classified[tid] = self.frame_count
-                                break
+            frame_rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
+            writer.append_data(frame_rgb)
 
-                    # Prune stale entries matching removed tracks
-                    for tid in list(self.track_last_classified.keys()):
-                        if tid not in self.tracker.tracks:
-                            del self.track_last_classified[tid]
+            if frame_idx % process_every_n == 0 and (
+                processed_count == 1 or processed_count % 3 == 0
+            ):
+                preview_placeholder.image(
+                    frame_rgb,
+                    caption=f"Live preview — frame {frame_idx + 1}"
+                    + (f" / {total_frames}" if total_frames > 0 else ""),
+                    width="stretch",
+                )
 
-                    self.last_results = [
-                        (
-                            (x1, y1, x2, y2),
-                            label,
-                            CLASS_COLORS.get(final_class, (34, 197, 94)),
-                        )
-                        for (x1, y1, x2, y2), final_class, label in smoothed
-                    ]
-                finally:
-                    model_lock.release()
+            frame_idx += 1
+            if total_frames > 0:
+                progress_bar.progress(
+                    min(1.0, frame_idx / total_frames),
+                    text=f"Processing frame {frame_idx}/{total_frames} (every {process_every_n} frames)...",
+                )
 
-            annotated = image.copy()
-            self._draw_last_results(annotated)
+        progress_bar.progress(1.0, text=f"Done! Processed {processed_count} of {frame_idx} frames.")
+        writer.close()
+        writer = None
 
-            return av.VideoFrame.from_ndarray(
-                annotated,
-                format="bgr24"
-            )
-
-        except Exception as error:
-
-            print("Video processing error:", error)
-
-            return av.VideoFrame.from_ndarray(
-                image,
-                format="bgr24"
-            )
+        video_bytes = out_path.read_bytes()
+        return video_bytes, class_counts, processed_count, frame_idx
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.close()
+        if out_path.exists():
+            out_path.unlink(missing_ok=True)
 
 
 # ==========================================
@@ -596,12 +719,24 @@ cls_confidence = st.sidebar.slider(
     step=0.05
 )
 
+video_every_n = st.sidebar.slider(
+    "Process every N frames",
+    min_value=1,
+    max_value=10,
+    value=3,
+    step=1
+)
+
+video_imgsz = st.sidebar.selectbox(
+    "Video YOLO image size (imgsz)",
+    options=[320, 416, 640],
+    index=1
+)
+
 st.sidebar.info(
     "YOLOv8 detects objects. "
     "MobileNetV3 classifies each detected crop."
 )
-
-fps_placeholder = st.sidebar.empty()
 
 
 # ==========================================
@@ -642,9 +777,10 @@ except Exception as error:
 # 9. APPLICATION MODES
 # ==========================================
 
-tab1, tab2 = st.tabs([
+tab1, tab2, tab3 = st.tabs([
     "📁 Upload Image",
-    "📹 Real-Time Detection"
+    "🎬 Video",
+    "📸 Camera snapshot"
 ])
 
 
@@ -913,65 +1049,200 @@ with tab1:
 
 
 # ==========================================
-# TAB 2: REAL-TIME DETECTION
+# TAB 2: VIDEO
 # ==========================================
 
 with tab2:
 
-    st.header("📹 Real-Time Waste Detection")
-
-    st.write(
-        "Activate your webcam to detect and classify "
-        "waste objects in real time."
+    st.header("🎬 Video Waste Detection")
+    st.caption(
+        "Upload a short video (max 60 seconds, max 1080p). Frames are resized so the "
+        "longest side is at most 960 px and labels are smoothed with a 7-frame IoU tracker."
     )
 
-    st.info(
-        "Allow camera access when your browser asks for permission."
+    uploaded_video = st.file_uploader(
+        "Upload a waste video",
+        type=["mp4", "avi", "mov"],
+        key="video_upload"
     )
 
-    ctx = webrtc.webrtc_streamer(
+    if uploaded_video is not None:
+        suffix = Path(uploaded_video.name).suffix.lower() or ".mp4"
+        st.video(uploaded_video)
 
-        key="ecosort-live-detection",
+        if st.button("▶️ Process Video", type="primary", key="process_video_btn"):
+            tmp_input = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+            tmp_input_path = Path(tmp_input.name)
+            try:
+                tmp_input.write(uploaded_video.getvalue())
+                tmp_input.close()
 
-        mode=webrtc.WebRtcMode.SENDRECV,
+                progress_bar = st.progress(0, text="Preparing video...")
+                preview_placeholder = st.empty()
 
-        video_processor_factory=partial(
-            WasteVideoProcessor,
-            model=model,
-            classifier=classifier,
-            classes=classes,
-            image_transform=image_transform,
-            device=device,
-            use_square_pad=use_square_pad,
-            confidence=confidence,
-            cls_confidence=cls_confidence
-        ),
+                video_bytes, class_counts, processed_count, total_read = process_video_file(
+                    video_path=tmp_input_path,
+                    model=model,
+                    classifier=classifier,
+                    classes=classes,
+                    image_transform=image_transform,
+                    device=device,
+                    use_square_pad=use_square_pad,
+                    confidence=confidence,
+                    cls_confidence=cls_confidence,
+                    process_every_n=video_every_n,
+                    video_imgsz=video_imgsz,
+                    progress_bar=progress_bar,
+                    preview_placeholder=preview_placeholder,
+                )
 
-        media_stream_constraints={
-            "video": {"width": 640, "height": 480, "frameRate": {"max": 15}},
-            "audio": False
-        },
+                preview_placeholder.empty()
+                st.success(
+                    f"Video processed! Analyzed {processed_count} of {total_read} frames."
+                )
 
-        async_processing=True
+                st.subheader("Annotated Video")
+                st.video(video_bytes)
+
+                out_filename = f"ecosort_{Path(uploaded_video.name).stem}.mp4"
+                st.download_button(
+                    label="⬇️ Download annotated video",
+                    data=video_bytes,
+                    file_name=out_filename,
+                    mime="video/mp4",
+                    width="stretch",
+                )
+
+                st.divider()
+                st.subheader("📊 Video Detection Summary")
+                if class_counts:
+                    summary_rows = [
+                        {"Class": cls_name, "Detections": count}
+                        for cls_name, count in class_counts.most_common()
+                    ]
+                    st.dataframe(
+                        summary_rows,
+                        width="stretch",
+                        hide_index=True,
+                    )
+                else:
+                    st.warning("No waste objects were detected in this video.")
+
+            except ValueError as err:
+                st.error(str(err))
+            except Exception as err:
+                st.error(f"Video processing error: {err}")
+            finally:
+                tmp_input.close()
+                if tmp_input_path.exists():
+                    tmp_input_path.unlink(missing_ok=True)
+
+
+# ==========================================
+# TAB 3: CAMERA SNAPSHOT
+# ==========================================
+
+with tab3:
+
+    st.header("📸 Camera Snapshot")
+    st.caption(
+        "Take a photo with your camera to run the same detection & classification pipeline "
+        "as Upload Image. You can also save the photo to dataset/Webcam/<class>/ for training."
     )
 
-    if ctx.state.playing:
+    camera_photo = st.camera_input(
+        "Take a photo of a waste object",
+        key="camera_snapshot_input"
+    )
 
-        st.success(
-            "Live detection and classification are running!"
-        )
-        if ctx.video_processor is not None:
-            fps_placeholder.metric("Webcam FPS", f"{ctx.video_processor.fps:.1f}")
+    if camera_photo is not None:
+        cam_image = ImageOps.exif_transpose(
+            Image.open(camera_photo)
+        ).convert("RGB")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.subheader("Captured Photo")
+            st.image(cam_image, width="stretch")
+
+        with st.spinner("YOLO and MobileNet are analyzing the snapshot..."):
+            annotated, cam_predictions, cam_fallback = analyze_image(
+                image_pil=cam_image,
+                model=model,
+                classifier=classifier,
+                classes=classes,
+                image_transform=image_transform,
+                device=device,
+                use_square_pad=use_square_pad,
+                confidence=confidence,
+                cls_confidence=cls_confidence,
+            )
+
+        with col2:
+            st.subheader("Detection & Classification Results")
+            st.image(
+                cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                width="stretch"
+            )
+
+        st.divider()
+        st.subheader("📊 Classification Results")
+
+        if cam_predictions:
+            st.dataframe(
+                cam_predictions,
+                width="stretch",
+                hide_index=True
+            )
+            st.metric("Total detected objects", len(cam_predictions))
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader("YOLO counts")
+                for name, count in Counter(item["YOLO class"] for item in cam_predictions).items():
+                    st.write(f"**{name} :** {count}")
+            with c2:
+                st.subheader("MobileNet counts")
+                for name, count in Counter(
+                    item["Final class (MobileNet)"]
+                    for item in cam_predictions
+                    if item["Final class (MobileNet)"] is not None
+                ).items():
+                    st.write(f"**{name} :** {count}")
+
+            if cam_fallback:
+                st.warning(
+                    "YOLOv8 did not detect a bounding box (common for Organic, Textile, "
+                    "or close-up photos). MobileNetV3 classified the full image instead."
+                )
+
+            if any(item["Confidence"] < 0.45 for item in cam_predictions):
+                st.warning(
+                    "One or more detections have low confidence (< 0.45). "
+                    "Check the '2nd choice' column for close alternatives."
+                )
         else:
-            fps_placeholder.caption("Webcam FPS: —")
+            st.warning("No waste objects detected by YOLO.")
 
-    else:
-
-        fps_placeholder.caption("Webcam FPS: —")
-        st.caption(
-            "Click START to activate your webcam. "
-            "Click STOP to end detection."
-        )
+        st.divider()
+        st.subheader("💾 Save Photo for Future Training")
+        save_cols = st.columns([2, 1])
+        with save_cols[0]:
+            chosen_class = st.selectbox(
+                "Select the true class",
+                options=classes,
+                key="webcam_save_class"
+            )
+        with save_cols[1]:
+            st.write("")
+            if st.button("Save to dataset/Webcam", key="webcam_save_btn", width="stretch"):
+                save_dir = BASE_DIR / "dataset" / "Webcam" / chosen_class
+                save_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                save_path = save_dir / f"webcam_{stamp}.jpg"
+                cam_image.save(save_path, format="JPEG", quality=95)
+                st.success(f"Saved photo to `dataset/Webcam/{chosen_class}/{save_path.name}`")
 
 
 # ==========================================

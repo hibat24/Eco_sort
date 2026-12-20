@@ -31,3 +31,11 @@ outputs/
 # OS
 .DS_Store
 Thumbs.db
+# Weights backups and temporary files
+.venv-1/
+weights/*copy*.pth
+weights/*old*.pth
+weights/*prev*.pth
+weights/*_NEW.pth
+errors/
+*.zip

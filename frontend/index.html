@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EcoSort AI — AI-Powered Waste Detection System</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800&family=Outfit:wght@500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Sticky Header -->
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <img src="/assets/logo.png" alt="" class="optional-img" data-fallback="♻️" />
+          <span class="emoji-fallback">♻️</span>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">EcoSort AI</span>
+          <span class="brand-sub">AI-Powered Waste Detection System</span>
+        </div>
+      </div>
+
+      <nav class="tab-bar" role="tablist" aria-label="Detection modes">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="upload">
+          <span aria-hidden="true">📁</span> Upload Image
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="video">
+          <span aria-hidden="true">🎬</span> Video
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="camera">
+          <span aria-hidden="true">📷</span> Camera snapshot
+        </button>
+      </nav>
+
+      <div class="header-right">
+        <button id="settings-toggle" class="settings-pill" type="button" aria-expanded="false" aria-controls="settings-panel">
+          <span aria-hidden="true">⚙️</span> Settings
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Collapsible Settings Panel -->
+    <section id="settings-panel" class="settings-panel" hidden>
+      <div class="settings-grid">
+        <div class="setting-item">
+          <div class="setting-label-row">
+            <label for="yolo-conf">YOLO Confidence Threshold</label>
+            <span id="yolo-conf-val" class="setting-value">0.25</span>
+          </div>
+          <input id="yolo-conf" type="range" min="0.10" max="0.90" step="0.05" value="0.25" />
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label-row">
+            <label for="cls-threshold">Classifier Confidence Threshold</label>
+            <span id="cls-threshold-val" class="setting-value">0.60</span>
+          </div>
+          <input id="cls-threshold" type="range" min="0.20" max="0.95" step="0.05" value="0.60" />
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label-row">
+            <label for="video-every-n">Process every N frames</label>
+            <span id="video-every-n-val" class="setting-value">3</span>
+          </div>
+          <input id="video-every-n" type="range" min="1" max="10" step="1" value="3" />
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label-row">
+            <label for="video-imgsz">YOLO image size (video)</label>
+            <span id="video-imgsz-val" class="setting-value">416</span>
+          </div>
+          <select id="video-imgsz">
+            <option value="320">320</option>
+            <option value="416" selected>416</option>
+            <option value="640">640</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="health-status" class="health-bar">
+        Checking backend model status...
+      </div>
+    </section>
+
+    <!-- Hero Banner -->
+    <section class="hero-card">
+      <div class="hero-decor hero-left" aria-hidden="true">
+        <img src="/assets/hero_left.png" alt="" class="optional-img" data-fallback="🌿" />
+        <span class="emoji-fallback">🌿</span>
+      </div>
+
+      <div class="hero-content">
+        <h1 class="hero-title">AI-Powered Waste Detection System</h1>
+        <p class="hero-subtitle">
+          Detect and classify waste using YOLOv8 and MobileNetV3. Let's keep our planet clean together!
+        </p>
+      </div>
+
+      <div class="hero-decor hero-right" aria-hidden="true">
+        <img src="/assets/hero_right.png" alt="" class="optional-img" data-fallback="🌍" />
+        <span class="emoji-fallback">🌍</span>
+      </div>
+    </section>
+
+    <!-- Global Error Banner -->
+    <div id="global-error" class="alert alert-error" role="alert" hidden></div>
+
+    <!-- TAB 1: UPLOAD IMAGE -->
+    <section id="tab-upload" class="tab-panel active" role="tabpanel">
+      <div class="section-header">
+        <h2 class="section-title">Waste Detection and Classification</h2>
+        <span class="badge-smart">✨ Smart AI Detection</span>
+      </div>
+
+      <div class="tip-box">
+        <span aria-hidden="true">💡</span>
+        <span>Upload mode works best with one object per photo.</span>
+      </div>
+
+      <div class="card upload-card">
+        <div id="image-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload an image by clicking or dragging and dropping">
+          <input id="image-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden />
+
+          <div id="dropzone-empty" class="dropzone-empty">
+            <div class="mascot-wrap" aria-hidden="true">
+              <img src="/assets/upload_mascot.png" alt="" class="optional-img" data-fallback="🗑️" />
+              <span class="emoji-fallback">🗑️</span>
+            </div>
+            <p class="dropzone-title">Drag &amp; drop a waste photo here</p>
+            <p class="dropzone-sub">or click to browse from your device (JPG, PNG, WEBP — max 100 MB)</p>
+          </div>
+
+          <div id="dropzone-preview" class="dropzone-preview" hidden>
+            <img id="preview-img" src="" alt="Selected waste photo preview" />
+            <p id="preview-filename" class="preview-filename"></p>
+          </div>
+        </div>
+
+        <div class="upload-actions">
+          <button id="upload-analyze-btn" class="btn-primary" type="button" disabled>
+            <span class="btn-label">Upload</span>
+          </button>
+          <button id="upload-clear-btn" class="btn-secondary" type="button" hidden>Clear</button>
+        </div>
+
+        <div class="chips-row" aria-label="Main waste categories">
+          <span class="chip chip-plastic">🧴 Plastic</span>
+          <span class="chip chip-paper">📄 Paper</span>
+          <span class="chip chip-glass">🫙 Glass</span>
+          <span class="chip chip-organic">🍃 Organic</span>
+        </div>
+      </div>
+
+      <div id="image-loading" class="loading-box" hidden>
+        <div class="spinner"></div>
+        <p>YOLOv8 and MobileNetV3 are analyzing your image...</p>
+      </div>
+
+      <div id="image-results" class="results-section" hidden></div>
+    </section>
+
+    <!-- TAB 2: VIDEO -->
+    <section id="tab-video" class="tab-panel" role="tabpanel" hidden>
+      <div class="section-header">
+        <h2 class="section-title">Video Waste Detection</h2>
+        <span class="badge-smart">🎞️ IoU Tracking</span>
+      </div>
+
+      <div class="tip-box">
+        <span aria-hidden="true">ℹ️</span>
+        <span>Upload a short video (MP4, AVI, MOV — max 60 seconds, max 1080p, max 100 MB). Frames are resized to 960 px max side and smoothed with a 7-frame IoU tracker.</span>
+      </div>
+
+      <div class="card upload-card">
+        <div id="video-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload a video by clicking or dragging and dropping">
+          <input id="video-input" type="file" accept=".mp4,.avi,.mov,video/mp4,video/avi,video/quicktime" hidden />
+          <div id="video-dropzone-empty" class="dropzone-empty">
+            <div class="mascot-wrap" aria-hidden="true">
+              <span class="emoji-fallback visible">🎬</span>
+            </div>
+            <p class="dropzone-title">Drag &amp; drop a waste video here</p>
+            <p class="dropzone-sub">MP4, AVI, or MOV — max 60 s, max 1080p</p>
+          </div>
+          <div id="video-dropzone-selected" class="dropzone-preview" hidden>
+            <p id="video-filename" class="preview-filename"></p>
+          </div>
+        </div>
+
+        <div class="upload-actions">
+          <button id="video-process-btn" class="btn-primary" type="button" disabled>
+            <span class="btn-label">Analyze Video</span>
+          </button>
+          <button id="video-clear-btn" class="btn-secondary" type="button" hidden>Clear</button>
+        </div>
+      </div>
+
+      <div id="video-progress-card" class="card progress-card" hidden>
+        <div class="progress-header">
+          <span id="video-progress-text">Uploading video...</span>
+          <span id="video-progress-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="video-progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div id="video-results" class="card results-card" hidden>
+        <h3 class="card-subtitle">Annotated Video</h3>
+        <video id="video-player" class="video-player" controls playsinline></video>
+        <div class="upload-actions">
+          <a id="video-download-link" class="btn-primary" href="#" download>⬇️ Download annotated video</a>
+        </div>
+
+        <h3 class="card-subtitle" style="margin-top: 24px;">Summary Counts</h3>
+        <div class="table-wrap">
+          <table class="results-table">
+            <thead>
+              <tr>
+                <th>Class</th>
+                <th>Detections (processed frames)</th>
+              </tr>
+            </thead>
+            <tbody id="video-summary-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CAMERA SNAPSHOT -->
+    <section id="tab-camera" class="tab-panel" role="tabpanel" hidden>
+      <div class="section-header">
+        <h2 class="section-title">Camera Snapshot</h2>
+        <span class="badge-smart">📷 Single Frame Capture</span>
+      </div>
+
+      <div class="tip-box">
+        <span aria-hidden="true">💡</span>
+        <span>Take a snapshot to run the exact same pipeline as Upload Image. No continuous streaming is used, keeping CPU usage low.</span>
+      </div>
+
+      <div class="card camera-card">
+        <div class="camera-stage">
+          <video id="camera-video" autoplay playsinline muted hidden></video>
+          <canvas id="camera-canvas" hidden></canvas>
+          <div id="camera-placeholder" class="camera-placeholder">
+            <span class="camera-emoji" aria-hidden="true">📷</span>
+            <p>Click "Start Camera" to allow camera access on localhost.</p>
+          </div>
+        </div>
+
+        <div class="upload-actions">
+          <button id="camera-start-btn" class="btn-secondary" type="button">Start Camera</button>
+          <button id="camera-snap-btn" class="btn-primary" type="button" disabled>Take photo</button>
+          <button id="camera-stop-btn" class="btn-secondary" type="button" hidden>Stop Camera</button>
+        </div>
+      </div>
+
+      <div id="camera-loading" class="loading-box" hidden>
+        <div class="spinner"></div>
+        <p>Analyzing snapshot...</p>
+      </div>
+
+      <div id="camera-results" class="results-section" hidden></div>
+
+      <div id="save-sample-card" class="card save-sample-card" hidden>
+        <h3 class="card-subtitle">Save to Training Set</h3>
+        <p class="save-desc">Choose the <strong>TRUE</strong> waste class for this photo to save it into <code>dataset/Webcam/&lt;class&gt;/</code>.</p>
+        <div class="save-controls">
+          <select id="save-class-select" aria-label="Select true class"></select>
+          <button id="save-sample-btn" class="btn-primary" type="button">Save to training set</button>
+        </div>
+        <div id="save-sample-msg" class="save-msg" hidden></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>EcoSort AI &bull; YOLOv8 + MobileNetV3 &bull; FastAPI Web Edition</p>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -9,3 +9,8 @@ torchvision
 imagehash
 scikit-learn
 matplotlib
+imageio
+imageio-ffmpeg
+fastapi
+uvicorn
+python-multipart
