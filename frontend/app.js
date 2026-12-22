@@ -1,634 +1,638 @@
 (() => {
-  const MAX_BYTES = 100 * 1024 * 1024;
-  const ALLOWED_IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".webp"];
-  const ALLOWED_VIDEO_EXTS = [".mp4", ".avi", ".mov"];
+  "use strict";
 
-  // Matches CLASS_COLORS in app.py (BGR -> HEX)
-  let classColors = {
-    Cardboard: "#d2822a",
-    Glass: "#1eb4d2",
-    Metal: "#788ca0",
-    Organic: "#41af32",
-    Other: "#808080",
-    Paper: "#2887dc",
-    Plastic: "#f0a523",
-    Textile: "#aa4bb4",
-    Uncertain: "#22c55e",
-  };
-  let knownClasses = [
-    "Cardboard",
-    "Glass",
-    "Metal",
-    "Organic",
-    "Other",
-    "Paper",
-    "Plastic",
-    "Textile",
+  const MAX_BYTES = 100 * 1024 * 1024;
+  const WEBCAM_FPS_LIMIT = 5;
+  const WEBCAM_COOLDOWN_MS = 220;
+
+  const SMOOTH_WINDOW = 5;
+  const CO2_PER_ITEM_KG = 0.25;
+  const DAILY_GOAL = 10;
+
+  const RANKS = [
+    { min: 0, name: "Sorting Sprout" },
+    { min: 3, name: "Eco Explorer" },
+    { min: 6, name: "Sorting Hero" },
   ];
 
-  // State
-  let selectedImageFile = null;
-  let selectedImageUrl = null;
-  let selectedVideoFile = null;
-  let cameraStream = null;
-  let lastSnapshotBlob = null;
-  let videoPollTimer = null;
+  const CATEGORY_KEYS = ["Plastic", "Glass", "Metal", "Paper", "Organic"];
 
-  // Helpers
+  const BIN_INFO = {
+    Glass: {
+      name: "Green Glass Bin",
+      guidance: "Drop off at glass bank or green bin",
+      tips: [
+        "Rinse out residue and remove metal lid first.",
+        "Tip: Metal caps go in the yellow recycling bin!",
+      ],
+    },
+    Plastic: {
+      name: "Yellow Recycling Bin",
+      guidance: "Place in yellow plastics and packaging bin",
+      tips: [
+        "Empty all liquid and crush bottle to save space.",
+        "Tip: Keep the plastic cap screwed on!",
+      ],
+    },
+    Metal: {
+      name: "Yellow Recycling Bin",
+      guidance: "Place in yellow cans and metals bin",
+      tips: [
+        "Rinse food residue from cans before recycling.",
+        "Tip: Do not crush aerosol cans.",
+      ],
+    },
+    Paper: {
+      name: "Blue Paper and Cardboard Bin",
+      guidance: "Drop into blue paper recycling bin",
+      tips: [
+        "Keep paper clean and dry before tossing.",
+        "Tip: Greasy pizza boxes go in compost or general waste.",
+      ],
+    },
+    Cardboard: {
+      name: "Blue Paper and Cardboard Bin",
+      guidance: "Flatten and place in blue cardboard bin",
+      tips: [
+        "Flatten boxes flat to save bin space.",
+        "Tip: Remove plastic packing tape if possible.",
+      ],
+    },
+    Organic: {
+      name: "Brown Compost Bin",
+      guidance: "Toss into brown organic compost bin",
+      tips: [
+        "Remove any fruit stickers or plastic wrappers.",
+        "Tip: Great for turning scraps into rich soil!",
+      ],
+    },
+    Other: {
+      name: "General Waste Bin",
+      guidance: "Dispose in regular household bin",
+      tips: [
+        "Make sure no recyclable parts can be separated.",
+        "Tip: Keeping non-recyclables out protects clean batches!",
+      ],
+    },
+  };
+
   const $ = (id) => document.getElementById(id);
 
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
+  const els = {
+    streakValue: $("streak-value"),
+    rankValue: $("rank-value"),
+    error: $("global-error"),
+    modeBtns: document.querySelectorAll(".mode-btn"),
+    stageModeTitle: $("stage-mode-title"),
+    webcamToggleBtn: $("webcam-toggle-btn"),
+    webcamFocusBtn: $("webcam-focus-btn"),
+    clearMediaBtn: $("clear-media-btn"),
+    liveBadge: $("live-badge"),
+    uploadZone: $("upload-zone"),
+    uploadTitle: $("upload-title"),
+    uploadSub: $("upload-sub"),
+    photoInput: $("photo-input"),
+    videoInput: $("video-input"),
+    webcamPlaceholder: $("webcam-placeholder"),
+    webcamVideo: $("webcam-video"),
+    webcamCanvas: $("webcam-canvas"),
+    stageImg: $("stage-img"),
+    resultVideo: $("result-video"),
+    focusBox: $("focus-box"),
+    videoProgressOverlay: $("video-progress-overlay"),
+    videoProgressText: $("video-progress-text"),
+    videoProgressFill: $("video-progress-fill"),
+    photoLoading: $("photo-loading"),
+    statusText: $("status-text"),
+    downloadVideoBtn: $("download-video-btn"),
+    quickSnapshotBtn: $("quick-snapshot-btn"),
+    drawerToggle: $("drawer-toggle"),
+    slidersToggle: $("sliders-toggle"),
+    drawer: $("webcam-drawer"),
+    webYolo: $("web-yolo-conf"),
+    webYoloVal: $("web-yolo-val"),
+    webCls: $("web-cls-threshold"),
+    webClsVal: $("web-cls-val"),
+    saveClassSelect: $("web-save-class"),
+    saveSampleBtn: $("web-save-sample-btn"),
+    saveMsg: $("web-save-msg"),
+    mochiSvg: $("mochi-svg"),
+    mochiText: $("mochi-text"),
+    destName: $("dest-name"),
+    destGuidance: $("dest-guidance"),
+    tipsList: $("tips-list"),
+    goalText: $("goal-text"),
+    goalFill: $("goal-fill"),
+    impactGrid: $("impact-grid"),
+    co2Value: $("co2-value"),
+    logBtn: $("log-item-btn"),
+    logMsg: $("log-msg"),
+  };
+
+  const SESSION_KEY = "ecosort_mochi_session_v2";
+  let session = { streak: 0, totalSorted: 0, counts: {}, co2Kg: 0 };
+  try {
+    const saved = JSON.parse(localStorage.getItem(SESSION_KEY) || "{}");
+    if (saved && typeof saved === "object") {
+      session = {
+        streak: Number(saved.streak || 0),
+        totalSorted: Number(saved.totalSorted || 0),
+        counts: saved.counts || {},
+        co2Kg: Number(saved.co2Kg || 0),
+      };
+    }
+  } catch (_) { }
+
+  let currentMode = "photo";
+  let lastDetectedLabel = null;
+  let webcamStream = null;
+  let webcamRunning = false;
+  let webcamTimer = null;
+  let pendingRequest = false;
+  let focusBoxOn = true;
+  let videoPollTimer = null;
+  const smoothHistory = new Array();
 
   function showError(msg) {
-    const el = $("global-error");
-    el.textContent = msg;
-    el.hidden = false;
+    els.error.textContent = msg;
+    els.error.hidden = false;
   }
 
   function clearError() {
-    const el = $("global-error");
-    el.textContent = "";
-    el.hidden = true;
+    els.error.hidden = true;
   }
 
-  function getExt(name) {
-    const idx = (name || "").lastIndexOf(".");
-    return idx >= 0 ? name.slice(idx).toLowerCase() : "";
-  }
-
-  function getSettings() {
-    return {
-      yoloConf: parseFloat($("yolo-conf").value),
-      clsThreshold: parseFloat($("cls-threshold").value),
-      everyN: parseInt($("video-every-n").value, 10),
-      imgsz: parseInt($("video-imgsz").value, 10),
-    };
-  }
-
-  function colorFor(label) {
-    return classColors[label] || "#2f9e5b";
-  }
-
-  // Optional decorative images: only show if loaded cleanly
-  document.querySelectorAll("img.optional-img").forEach((img) => {
-    img.addEventListener("load", () => img.classList.add("loaded"));
-    img.addEventListener("error", () => img.classList.remove("loaded"));
-    if (img.complete && img.naturalWidth > 0) {
-      img.classList.add("loaded");
+  function updateImpactUI() {
+    els.streakValue.textContent = `${session.streak} Item${session.streak === 1 ? "" : "s"}`;
+    let rank = RANKS.at(0).name;
+    for (const r of RANKS) {
+      if (session.streak >= r.min) rank = r.name;
     }
-  });
+    els.rankValue.textContent = rank;
 
-  // Tabs
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      clearError();
-      const target = btn.dataset.tab;
-      document.querySelectorAll(".tab-btn").forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      document.querySelectorAll(".tab-panel").forEach((panel) => {
-        const active = panel.id === `tab-${target}`;
-        panel.classList.toggle("active", active);
-        panel.hidden = !active;
-      });
-    });
-  });
+    els.goalText.textContent = `Daily Goal: ${Math.min(session.totalSorted, DAILY_GOAL)}/${DAILY_GOAL} sorted!`;
+    els.goalFill.style.width = `${Math.min(100, (session.totalSorted / DAILY_GOAL) * 100)}%`;
+    els.co2Value.textContent = `${session.co2Kg.toFixed(2)}kg`;
 
-  // Settings collapsible
-  const settingsBtn = $("settings-toggle");
-  const settingsPanel = $("settings-panel");
-  settingsBtn.addEventListener("click", () => {
-    const isHidden = settingsPanel.hidden;
-    settingsPanel.hidden = !isHidden;
-    settingsBtn.setAttribute("aria-expanded", isHidden ? "true" : "false");
-  });
-
-  function bindRange(inputId, valueId, formatter = (v) => v) {
-    const input = $(inputId);
-    const out = $(valueId);
-    const sync = () => {
-      out.textContent = formatter(input.value);
-    };
-    input.addEventListener("input", sync);
-    sync();
+    els.impactGrid.innerHTML = CATEGORY_KEYS.map(
+      (key) => `<span class="impact-chip">${key} <strong>${session.counts[key] || 0}</strong></span>`
+    ).join("");
   }
-  bindRange("yolo-conf", "yolo-conf-val", (v) => Number(v).toFixed(2));
-  bindRange("cls-threshold", "cls-threshold-val", (v) => Number(v).toFixed(2));
-  bindRange("video-every-n", "video-every-n-val");
-  $("video-imgsz").addEventListener("change", (e) => {
-    $("video-imgsz-val").textContent = e.target.value;
-  });
 
-  // Populate save-class select
-  function populateClassSelect() {
-    const sel = $("save-class-select");
-    sel.innerHTML = knownClasses
-      .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
-      .join("");
+  function setMood(mood, message) {
+    els.mochiSvg.className.baseVal = `mochi-svg mood-${mood}`;
+    els.mochiText.textContent = message;
   }
-  populateClassSelect();
 
-  // Health check
-  async function checkHealth() {
-    try {
-      const res = await fetch("/api/health");
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (Array.isArray(data.classes) && data.classes.length) {
-        knownClasses = data.classes;
-        populateClassSelect();
-      }
-      if (data.class_colors) {
-        classColors = { ...classColors, ...data.class_colors };
-      }
-      $("health-status").textContent =
-        `Models ready — YOLO: ${data.yolo_model} | Classifier: ${data.mobilenet_model} (${data.mobilenet_arch}) | Device: ${data.device} | pad_to_square: ${data.pad_to_square}`;
-    } catch (err) {
-      $("health-status").textContent = `Could not reach backend (/api/health): ${err.message}`;
-    }
-  }
-  checkHealth();
-
-  // Shared results renderer for Upload Image & Camera Snapshot
-  function renderImageResults(container, originalSrc, data) {
-    const objects = data.objects || [];
-    const counts = {};
-    objects.forEach((o) => {
-      counts[o.label] = (counts[o.label] || 0) + 1;
-    });
-
-    const warnings = [];
-    if (data.fallback_used) {
-      warnings.push(
-        "YOLOv8 did not detect a bounding box (common for Organic, Textile, or close-up photos). MobileNetV3 classified the full image instead."
-      );
-    }
-    if (objects.some((o) => o.confidence < 0.45)) {
-      warnings.push(
-        "One or more detections have low confidence (< 0.45). Check the 2nd choice column for close alternatives."
-      );
+  function applyDetectionToCards(label, confidence) {
+    const clsThreshold = Number(els.webCls.value);
+    if (!label) {
+      lastDetectedLabel = null;
+      els.logBtn.disabled = true;
+      setMood("thinking", "Hmm, I couldn't spot an item. Try moving closer or adjusting lighting!");
+      els.statusText.textContent = "No item detected — try again";
+      return;
     }
 
-    const warningsHtml = warnings
-      .map((w) => `<div class="alert alert-warning">⚠️ ${escapeHtml(w)}</div>`)
-      .join("");
+    lastDetectedLabel = label;
+    els.logBtn.disabled = false;
 
-    const countCardsHtml = Object.entries(counts)
-      .sort((a, b) => b[1] - a[1])
-      .map(
-        ([cls, cnt]) => `
-        <div class="count-card" style="border-left-color: ${escapeHtml(colorFor(cls))}">
-          <div class="count-card-label">${escapeHtml(cls)}</div>
-          <div class="count-card-value">${cnt}</div>
-        </div>`
-      )
-      .join("");
+    const info = BIN_INFO[label] || BIN_INFO.Other;
+    els.destName.textContent = info.name;
+    els.destGuidance.textContent = info.guidance;
+    els.tipsList.innerHTML = info.tips.map((t) => `<li>${t}</li>`).join("");
 
-    const rowsHtml = objects
-      .map(
-        (o, idx) => `
-        <tr>
-          <td>${idx + 1}</td>
-          <td><span class="class-badge" style="background: ${escapeHtml(colorFor(o.label))}">${escapeHtml(o.label)}</span></td>
-          <td>${(o.confidence * 100).toFixed(1)}%</td>
-          <td>${escapeHtml(o.second_choice || "-")}</td>
-          <td>${escapeHtml(o.yolo_class)} (${Number(o.yolo_conf || 0).toFixed(2)})</td>
-        </tr>`
-      )
-      .join("");
+    if (confidence >= clsThreshold) {
+      setMood("happy", `Yay! That's recyclable ${label.toLowerCase()}!`);
+      els.statusText.textContent = `Locked on: ${label} (${Math.round(confidence * 100)}%)`;
+    } else {
+      setMood("thinking", `Looks like ${label}, hold steady so I can be sure!`);
+      els.statusText.textContent = "Holding still... detecting item!";
+    }
+  }
 
-    const tableSection = objects.length
-      ? `
-        <div class="card">
-          <h3 class="card-subtitle">Classification Summary (${objects.length} object${objects.length > 1 ? "s" : ""})</h3>
-          <div class="count-cards">${countCardsHtml}</div>
-          <div class="table-wrap">
-            <table class="results-table">
-              <thead>
-                <tr>
-                  <th>Object</th>
-                  <th>Class</th>
-                  <th>Confidence</th>
-                  <th>2nd choice</th>
-                  <th>YOLO class</th>
-                </tr>
-              </thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
-          </div>
-        </div>`
-      : `<div class="alert alert-warning">No waste objects detected by YOLO.</div>`;
-
-    container.innerHTML = `
-      ${warningsHtml}
-      <div class="compare-grid">
-        <div class="card">
-          <h3 class="card-subtitle">Original Image</h3>
-          <div class="img-frame">
-            <img src="${originalSrc}" alt="Original waste image" />
-          </div>
-        </div>
-        <div class="card">
-          <h3 class="card-subtitle">Detection &amp; Classification</h3>
-          <div class="img-frame">
-            <img src="data:image/jpeg;base64,${data.annotated_image}" alt="Annotated detection image" />
-          </div>
-        </div>
-      </div>
-      ${tableSection}
+  function resetCards() {
+    lastDetectedLabel = null;
+    els.logBtn.disabled = true;
+    els.destName.textContent = "Waiting for scan...";
+    els.destGuidance.textContent = "Upload or scan an item";
+    els.tipsList.innerHTML = `
+      <li>Scan any bottle, can, paper, or glass item.</li>
+      <li>Mochi will show you how to prep it before tossing.</li>
     `;
-    container.hidden = false;
+    setMood("idle", "Show me a waste item and I'll help you sort it!");
   }
 
-  async function predictImageBlob(blobOrFile, filename) {
-    const s = getSettings();
-    const form = new FormData();
-    form.append("file", blobOrFile, filename || blobOrFile.name || "image.jpg");
-    form.append("yolo_conf", String(s.yoloConf));
-    form.append("cls_threshold", String(s.clsThreshold));
-
-    const res = await fetch("/api/predict/image", { method: "POST", body: form });
-    if (!res.ok) {
-      let detail = `Server error (${res.status})`;
-      try {
-        const err = await res.json();
-        if (err.detail) detail = err.detail;
-      } catch (_) {}
-      throw new Error(detail);
-    }
-    return res.json();
-  }
-
-  // ==============================
-  // TAB 1: UPLOAD IMAGE
-  // ==============================
-  const imageDropzone = $("image-dropzone");
-  const imageInput = $("image-input");
-  const uploadBtn = $("upload-analyze-btn");
-  const clearBtn = $("upload-clear-btn");
-
-  function setSelectedImage(file) {
+  function switchMode(mode) {
+    currentMode = mode;
     clearError();
-    if (!file) return;
-    if (file.size > MAX_BYTES) {
-      showError("File is too large. Maximum allowed size is 100 MB.");
-      return;
-    }
-    const ext = getExt(file.name);
-    if (!ALLOWED_IMAGE_EXTS.includes(ext) && !file.type.startsWith("image/")) {
-      showError("Invalid file type. Please choose a JPG, PNG, or WEBP image.");
-      return;
-    }
-
-    if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl);
-    selectedImageFile = file;
-    selectedImageUrl = URL.createObjectURL(file);
-
-    $("preview-img").src = selectedImageUrl;
-    $("preview-filename").textContent = file.name;
-    $("dropzone-empty").hidden = true;
-    $("dropzone-preview").hidden = false;
-    uploadBtn.disabled = false;
-    clearBtn.hidden = false;
-    $("image-results").hidden = true;
-  }
-
-  function clearSelectedImage() {
-    if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl);
-    selectedImageFile = null;
-    selectedImageUrl = null;
-    imageInput.value = "";
-    $("dropzone-empty").hidden = false;
-    $("dropzone-preview").hidden = true;
-    uploadBtn.disabled = true;
-    clearBtn.hidden = true;
-    $("image-results").hidden = true;
-  }
-
-  imageDropzone.addEventListener("click", () => imageInput.click());
-  imageDropzone.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      imageInput.click();
-    }
-  });
-  imageInput.addEventListener("change", (e) => setSelectedImage(e.target.files[0]));
-
-  ["dragenter", "dragover"].forEach((evt) => {
-    imageDropzone.addEventListener(evt, (e) => {
-      e.preventDefault();
-      imageDropzone.classList.add("dragover");
-    });
-  });
-  ["dragleave", "drop"].forEach((evt) => {
-    imageDropzone.addEventListener(evt, (e) => {
-      e.preventDefault();
-      imageDropzone.classList.remove("dragover");
-    });
-  });
-  imageDropzone.addEventListener("drop", (e) => {
-    const file = e.dataTransfer?.files?.[0];
-    if (file) setSelectedImage(file);
-  });
-
-  clearBtn.addEventListener("click", clearSelectedImage);
-
-  uploadBtn.addEventListener("click", async () => {
-    if (!selectedImageFile) return;
-    clearError();
-    $("image-loading").hidden = false;
-    $("image-results").hidden = true;
-    uploadBtn.disabled = true;
-
-    try {
-      const data = await predictImageBlob(selectedImageFile, selectedImageFile.name);
-      renderImageResults($("image-results"), selectedImageUrl, data);
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      $("image-loading").hidden = true;
-      uploadBtn.disabled = !selectedImageFile;
-    }
-  });
-
-  // ==============================
-  // TAB 2: VIDEO
-  // ==============================
-  const videoDropzone = $("video-dropzone");
-  const videoInput = $("video-input");
-  const videoProcessBtn = $("video-process-btn");
-  const videoClearBtn = $("video-clear-btn");
-
-  function setSelectedVideo(file) {
-    clearError();
-    if (!file) return;
-    if (file.size > MAX_BYTES) {
-      showError("Video is too large. Maximum allowed size is 100 MB.");
-      return;
-    }
-    const ext = getExt(file.name);
-    if (!ALLOWED_VIDEO_EXTS.includes(ext)) {
-      showError("Invalid video type. Please upload an MP4, AVI, or MOV file.");
-      return;
-    }
-    selectedVideoFile = file;
-    $("video-filename").textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`;
-    $("video-dropzone-empty").hidden = true;
-    $("video-dropzone-selected").hidden = false;
-    videoProcessBtn.disabled = false;
-    videoClearBtn.hidden = false;
-    $("video-results").hidden = true;
-  }
-
-  function clearSelectedVideo() {
+    stopWebcam();
     if (videoPollTimer) {
       clearInterval(videoPollTimer);
       videoPollTimer = null;
     }
-    selectedVideoFile = null;
-    videoInput.value = "";
-    $("video-dropzone-empty").hidden = false;
-    $("video-dropzone-selected").hidden = true;
-    videoProcessBtn.disabled = true;
-    videoClearBtn.hidden = true;
-    $("video-progress-card").hidden = true;
-    $("video-results").hidden = true;
+    smoothHistory.length = 0;
+
+    els.modeBtns.forEach((b) => {
+      const active = b.dataset.mode === mode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+
+    els.stageImg.hidden = true;
+    els.resultVideo.hidden = true;
+    els.downloadVideoBtn.hidden = true;
+    els.clearMediaBtn.hidden = true;
+    els.videoProgressOverlay.hidden = true;
+    els.photoLoading.hidden = true;
+    resetCards();
+
+    if (mode === "photo") {
+      els.stageModeTitle.textContent = "Photo Upload Feed";
+      els.webcamToggleBtn.hidden = true;
+      els.webcamFocusBtn.hidden = true;
+      els.liveBadge.hidden = true;
+      els.focusBox.hidden = true;
+      els.webcamPlaceholder.hidden = true;
+      els.quickSnapshotBtn.hidden = true;
+      els.uploadZone.hidden = false;
+      els.uploadTitle.textContent = "Drag and drop a waste photo here";
+      els.uploadSub.textContent = "or click to browse (JPG, PNG, WEBP — max 100 MB)";
+      els.statusText.textContent = "Drop a photo to scan instantly!";
+    } else if (mode === "video") {
+      els.stageModeTitle.textContent = "Video Upload Feed";
+      els.webcamToggleBtn.hidden = true;
+      els.webcamFocusBtn.hidden = true;
+      els.liveBadge.hidden = true;
+      els.focusBox.hidden = true;
+      els.webcamPlaceholder.hidden = true;
+      els.quickSnapshotBtn.hidden = true;
+      els.uploadZone.hidden = false;
+      els.uploadTitle.textContent = "Drag and drop a waste video here";
+      els.uploadSub.textContent = "or click to browse (MP4, AVI, MOV — max 100 MB)";
+      els.statusText.textContent = "Upload a short clip to analyze!";
+    } else {
+      els.stageModeTitle.textContent = "Live Webcam Feed";
+      els.webcamToggleBtn.hidden = false;
+      els.webcamFocusBtn.hidden = false;
+      els.uploadZone.hidden = true;
+      els.webcamPlaceholder.hidden = false;
+      els.quickSnapshotBtn.hidden = false;
+      els.statusText.textContent = "Click Start Camera to begin live sorting!";
+    }
   }
 
-  videoDropzone.addEventListener("click", () => videoInput.click());
-  videoDropzone.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      videoInput.click();
-    }
+  els.modeBtns.forEach((btn) => {
+    btn.addEventListener("click", () => switchMode(btn.dataset.mode));
   });
-  videoInput.addEventListener("change", (e) => setSelectedVideo(e.target.files[0]));
-  ["dragenter", "dragover"].forEach((evt) => {
-    videoDropzone.addEventListener(evt, (e) => {
-      e.preventDefault();
-      videoDropzone.classList.add("dragover");
-    });
-  });
-  ["dragleave", "drop"].forEach((evt) => {
-    videoDropzone.addEventListener(evt, (e) => {
-      e.preventDefault();
-      videoDropzone.classList.remove("dragover");
-    });
-  });
-  videoDropzone.addEventListener("drop", (e) => {
-    const file = e.dataTransfer?.files?.[0];
-    if (file) setSelectedVideo(file);
-  });
-  videoClearBtn.addEventListener("click", clearSelectedVideo);
 
-  videoProcessBtn.addEventListener("click", async () => {
-    if (!selectedVideoFile) return;
+  els.uploadZone.addEventListener("click", () => {
+    if (currentMode === "photo") els.photoInput.click();
+    else if (currentMode === "video") els.videoInput.click();
+  });
+
+  ["dragenter", "dragover"].forEach((ev) => {
+    els.uploadZone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      els.uploadZone.classList.add("dragover");
+    });
+  });
+  ["dragleave", "drop"].forEach((ev) => {
+    els.uploadZone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      els.uploadZone.classList.remove("dragover");
+    });
+  });
+  els.uploadZone.addEventListener("drop", (e) => {
+    const file = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files.item(0) : null;
+    if (!file) return;
+    if (currentMode === "photo") analyzePhotoFile(file);
+    else if (currentMode === "video") analyzeVideoFile(file);
+  });
+  els.photoInput.addEventListener("change", (e) => {
+    const file = e.target.files ? e.target.files.item(0) : null;
+    if (file) analyzePhotoFile(file);
+  });
+  els.videoInput.addEventListener("change", (e) => {
+    const file = e.target.files ? e.target.files.item(0) : null;
+    if (file) analyzeVideoFile(file);
+  });
+  els.clearMediaBtn.addEventListener("click", () => switchMode(currentMode));
+  async function analyzePhotoFile(file) {
+    if (file.size > MAX_BYTES) return showError("File exceeds 100 MB limit.");
     clearError();
-    if (videoPollTimer) clearInterval(videoPollTimer);
-
-    const s = getSettings();
-    const form = new FormData();
-    form.append("file", selectedVideoFile, selectedVideoFile.name);
-    form.append("every_n", String(s.everyN));
-    form.append("imgsz", String(s.imgsz));
-    form.append("yolo_conf", String(s.yoloConf));
-    form.append("cls_threshold", String(s.clsThreshold));
-
-    videoProcessBtn.disabled = true;
-    $("video-results").hidden = true;
-    $("video-progress-card").hidden = false;
-    $("video-progress-text").textContent = "Uploading video...";
-    $("video-progress-pct").textContent = "0%";
-    $("video-progress-fill").style.width = "0%";
-
+    els.uploadZone.hidden = true;
+    els.photoLoading.hidden = false;
+    els.statusText.textContent = "Analyzing photo...";
     try {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      form.append("mode", "photo");
+      form.append("yolo_conf", String(Number(els.webYolo.value)));
+      form.append("cls_threshold", String(Number(els.webCls.value)));
+      const res = await fetch("/api/predict/image", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Photo prediction failed.");
+      els.stageImg.src = `data:image/jpeg;base64,${data.annotated_image}`;
+      els.stageImg.hidden = false;
+      els.clearMediaBtn.hidden = false;
+      const objects = Array.isArray(data.objects) ? data.objects : new Array();
+      const top = objects.at(0) || null;
+      applyDetectionToCards(top ? top.label : null, top ? top.confidence : 0);
+    } catch (err) {
+      showError(err.message);
+      els.uploadZone.hidden = false;
+    } finally {
+      els.photoLoading.hidden = true;
+      els.photoInput.value = "";
+    }
+  }
+  async function analyzeVideoFile(file) {
+    if (file.size > MAX_BYTES) return showError("Video exceeds 100 MB limit.");
+    clearError();
+    els.uploadZone.hidden = true;
+    els.videoProgressOverlay.hidden = false;
+    els.videoProgressText.textContent = "Uploading video...";
+    els.videoProgressFill.style.width = "5%";
+    try {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      form.append("every_n", "3");
+      form.append("imgsz", "416");
+      form.append("yolo_conf", String(Number(els.webYolo.value)));
+      form.append("cls_threshold", String(Number(els.webCls.value)));
       const res = await fetch("/api/predict/video", { method: "POST", body: form });
-      if (!res.ok) {
-        let detail = `Server error (${res.status})`;
-        try {
-          const err = await res.json();
-          if (err.detail) detail = err.detail;
-        } catch (_) {}
-        throw new Error(detail);
-      }
-      const { job_id } = await res.json();
-
+      const startData = await res.json();
+      if (!res.ok) throw new Error(startData.detail || "Video upload failed.");
+      const jobId = startData.job_id;
       videoPollTimer = setInterval(async () => {
         try {
-          const jRes = await fetch(`/api/jobs/${job_id}`);
-          if (!jRes.ok) throw new Error(`Job check failed (${jRes.status})`);
+          const jRes = await fetch(`/api/jobs/${jobId}`);
           const job = await jRes.json();
+          const pct = Math.min(100, Math.round(Number(job.progress || 0)));
+          els.videoProgressFill.style.width = `${pct}%`;
+          els.videoProgressText.textContent = `Scanning video frames... ${pct}%`;
 
-          const pct = Math.min(100, Math.max(0, Number(job.progress || 0)));
-          $("video-progress-fill").style.width = `${pct}%`;
-          $("video-progress-pct").textContent = `${pct.toFixed(0)}%`;
+          if (job.status === "done") {
+            clearInterval(videoPollTimer);
+            videoPollTimer = null;
+            els.videoProgressOverlay.hidden = true;
+            els.resultVideo.src = job.video_url || "/api/videos/" + jobId + ".mp4";
+            els.resultVideo.hidden = false;
+            els.downloadVideoBtn.href = els.resultVideo.src;
+            els.downloadVideoBtn.hidden = false;
+            els.clearMediaBtn.hidden = false;
 
-          if (job.status === "processing" || job.status === "queued") {
-            $("video-progress-text").textContent =
-              job.total_frames > 0
-                ? `Processing frame ${job.total_frames} (${job.processed_frames} analyzed)...`
-                : "Queued for processing...";
-            return;
-          }
-
-          clearInterval(videoPollTimer);
-          videoPollTimer = null;
-          videoProcessBtn.disabled = false;
-
-          if (job.status === "error") {
-            $("video-progress-card").hidden = true;
+            const entries = Object.entries(job.summary_counts || {}).sort((a, b) => b[1] - a[1]);
+            const topEntry = entries[0] || null;
+            const topLabel = topEntry ? topEntry[0] : null;
+            applyDetectionToCards(topLabel, topLabel ? 0.9 : 0);
+            els.statusText.textContent = topLabel
+              ? "Video complete — top item: " + topLabel
+              : "Video complete!";
+          } else if (job.status === "error") {
+            clearInterval(videoPollTimer);
+            videoPollTimer = null;
+            els.videoProgressOverlay.hidden = true;
+            els.uploadZone.hidden = false;
             showError(job.error || "Video processing failed.");
-            return;
           }
-
-          $("video-progress-text").textContent = "Done!";
-          $("video-player").src = job.video_url;
-          $("video-download-link").href = job.video_url;
-
-          const counts = job.summary_counts || {};
-          const entries = Object.entries(counts);
-          $("video-summary-body").innerHTML = entries.length
-            ? entries
-                .map(
-                  ([cls, cnt]) => `
-                  <tr>
-                    <td><span class="class-badge" style="background: ${escapeHtml(colorFor(cls))}">${escapeHtml(cls)}</span></td>
-                    <td>${cnt}</td>
-                  </tr>`
-                )
-                .join("")
-            : `<tr><td colspan="2">No waste objects detected.</td></tr>`;
-
-          $("video-results").hidden = false;
         } catch (pollErr) {
           clearInterval(videoPollTimer);
           videoPollTimer = null;
-          videoProcessBtn.disabled = false;
-          showError(pollErr.message);
+          els.videoProgressOverlay.hidden = true;
+          showError(`Error fetching job status: ${pollErr.message}`);
         }
-      }, 900);
-    } catch (err) {
-      $("video-progress-card").hidden = true;
-      videoProcessBtn.disabled = false;
-      showError(err.message);
-    }
-  });
-
-  // ==============================
-  // TAB 3: CAMERA SNAPSHOT
-  // ==============================
-  const camVideo = $("camera-video");
-  const camCanvas = $("camera-canvas");
-  const camPlaceholder = $("camera-placeholder");
-  const camStartBtn = $("camera-start-btn");
-  const camSnapBtn = $("camera-snap-btn");
-  const camStopBtn = $("camera-stop-btn");
-
-  function stopCamera() {
-    if (cameraStream) {
-      cameraStream.getTracks().forEach((t) => t.stop());
-      cameraStream = null;
-    }
-    camVideo.srcObject = null;
-    camVideo.hidden = true;
-    camPlaceholder.hidden = false;
-    camSnapBtn.disabled = true;
-    camStopBtn.hidden = true;
-    camStartBtn.hidden = false;
+      }, 750);
+  } catch (err) {
+    els.videoProgressOverlay.hidden = true;
+    els.uploadZone.hidden = false;
+    showError(err.message);
+  } finally {
+    els.videoInput.value = "";
   }
+}
 
-  camStartBtn.addEventListener("click", async () => {
+  async function startWebcam() {
     clearError();
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showError("Camera API is not available in this browser or requires localhost/HTTPS.");
-      return;
-    }
     try {
-      cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
+      webcamStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false,
       });
-      camVideo.srcObject = cameraStream;
-      camVideo.hidden = false;
-      camPlaceholder.hidden = true;
-      camSnapBtn.disabled = false;
-      camStopBtn.hidden = false;
-      camStartBtn.hidden = true;
+      els.webcamVideo.srcObject = webcamStream;
+      els.webcamVideo.style.position = "absolute";
+      els.webcamVideo.style.inset = "0";
+      els.webcamVideo.style.opacity = "1";
+      els.webcamPlaceholder.hidden = true;
+      els.webcamVideo.hidden = false;
+      els.liveBadge.hidden = false;
+      els.focusBox.hidden = !focusBoxOn;
+      els.quickSnapshotBtn.hidden = false;
+      els.webcamToggleBtn.textContent = "Stop Camera";
+      webcamRunning = true;
+      smoothHistory.length = 0;
+
+      runWebcamLoop();
     } catch (err) {
-      showError(`Could not access camera: ${err.message}`);
+      showError("Camera error: " + err.message);
     }
+  }
+
+  function stopWebcam() {
+    webcamRunning = false;
+    if (webcamStream) {
+      webcamStream.getTracks().forEach((t) => t.stop());
+      webcamStream = null;
+    }
+    els.webcamVideo.srcObject = null;
+    els.webcamVideo.style.opacity = "1";
+    els.webcamVideo.hidden = true;
+    els.stageImg.hidden = true;
+    els.liveBadge.hidden = true;
+    els.focusBox.hidden = true;
+    els.quickSnapshotBtn.hidden = true;
+    els.webcamToggleBtn.textContent = "Start Camera";
+    if (currentMode === "webcam") els.webcamPlaceholder.hidden = false;
+  }
+
+  els.webcamToggleBtn.addEventListener("click", () => {
+    if (webcamRunning) stopWebcam();
+    else startWebcam();
   });
 
-  camStopBtn.addEventListener("click", stopCamera);
+  els.webcamFocusBtn.addEventListener("click", () => {
+    focusBoxOn = !focusBoxOn;
+    els.webcamFocusBtn.classList.toggle("active", focusBoxOn);
+    els.webcamFocusBtn.textContent = focusBoxOn ? "Focus Box: ON" : "Focus Box: OFF";
+    if (webcamRunning) els.focusBox.hidden = !focusBoxOn;
+  });
 
-  camSnapBtn.addEventListener("click", async () => {
-    if (!cameraStream) return;
-    clearError();
-    const w = camVideo.videoWidth || 640;
-    const h = camVideo.videoHeight || 480;
-    camCanvas.width = w;
-    camCanvas.height = h;
-    camCanvas.getContext("2d").drawImage(camVideo, 0, 0, w, h);
+  function smoothPrediction(label, conf) {
+    smoothHistory.push({ label, conf });
+    while (smoothHistory.length > SMOOTH_WINDOW) smoothHistory.shift();
+    const scores = {};
+    smoothHistory.forEach((item) => {
+      scores[item.label] = (scores[item.label] || 0) + item.conf;
+    });
+    const best = Object.keys(scores).reduce((a, b) => (scores[a] >= scores[b] ? a : b));
+    const matching = smoothHistory.filter((i) => i.label === best);
+    const avgConf = matching.reduce((s, i) => s + i.conf, 0) / matching.length;
+    return { label: best, conf: avgConf };
+  }
 
-    const dataUrl = camCanvas.toDataURL("image/jpeg", 0.92);
-    const blob = await new Promise((resolve) => camCanvas.toBlob(resolve, "image/jpeg", 0.92));
-    if (!blob) {
-      showError("Could not capture photo from camera.");
+  async function runWebcamLoop() {
+    while (webcamRunning) {
+      const v = els.webcamVideo;
+      if (v.readyState >= 2 && v.videoWidth > 0) {
+        const c = els.webcamCanvas;
+        let sx = 0, sy = 0, sw = v.videoWidth, sh = v.videoHeight;
+
+        // Crop strictly inside the Focus Box so hands & room background are ignored
+        if (focusBoxOn) {
+          sw = Math.round(v.videoWidth * 0.55);
+          sh = Math.round(v.videoHeight * 0.65);
+          sx = Math.round((v.videoWidth - sw) / 2);
+          sy = Math.round((v.videoHeight - sh) / 2);
+        }
+
+        const targetW = 480;
+        const targetH = Math.round((sh / sw) * targetW);
+        c.width = targetW;
+        c.height = targetH;
+        c.getContext("2d").drawImage(v, sx, sy, sw, sh, 0, 0, targetW, targetH);
+
+        const blob = await new Promise((resolve) => c.toBlob(resolve, "image/jpeg", 0.88));
+        if (blob && webcamRunning) {
+          try {
+            const form = new FormData();
+            form.append("file", blob, "webcam.jpg");
+            form.append("yolo_conf", String(Number(els.webYolo.value)));
+            form.append("cls_threshold", String(Number(els.webCls.value)));
+
+            const res = await fetch("/api/predict/image", { method: "POST", body: form });
+            if (res.ok && webcamRunning) {
+              const data = await res.json();
+              if (data.annotated_image) {
+                els.stageImg.style.position = "absolute";
+                els.stageImg.style.inset = "0";
+                els.stageImg.src = "data:image/jpeg;base64," + data.annotated_image;
+                els.stageImg.hidden = false;
+                els.webcamVideo.style.opacity = "0";
+              }
+
+              const objects = Array.isArray(data.objects) ? data.objects : new Array();
+              // Pick only the single largest/most confident object in the box
+              const top = objects.reduce((best, cur) => (!best || cur.confidence > best.confidence ? cur : best), null);
+              if (top) {
+                const smoothed = smoothPrediction(top.label, top.confidence);
+                applyDetectionToCards(smoothed.label, smoothed.conf);
+              } else {
+                els.statusText.textContent = "Place item inside the center box";
+              }
+            }
+          } catch (_) { }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+
+
+  els.drawerToggle.addEventListener("click", () => {
+    els.drawer.hidden = !els.drawer.hidden;
+  });
+
+  els.webYolo.addEventListener("input", () => {
+    els.webYoloVal.textContent = Number(els.webYolo.value).toFixed(2);
+  });
+
+  els.webCls.addEventListener("input", () => {
+    els.webClsVal.textContent = Number(els.webCls.value).toFixed(2);
+  });
+
+  async function saveWebcamSample() {
+    if (!webcamRunning) {
+      els.statusText.textContent = "Start the camera first to save a sample!";
+      setMood("thinking", "Turn on the camera first so I can snap a photo!");
       return;
     }
-    lastSnapshotBlob = blob;
-
-    $("camera-loading").hidden = false;
-    $("camera-results").hidden = true;
-    $("save-sample-card").hidden = true;
-    $("save-sample-msg").hidden = true;
-    camSnapBtn.disabled = true;
-
-    try {
-      const data = await predictImageBlob(blob, "snapshot.jpg");
-      renderImageResults($("camera-results"), dataUrl, data);
-      $("save-sample-card").hidden = false;
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      $("camera-loading").hidden = true;
-      camSnapBtn.disabled = !cameraStream;
+    const v = els.webcamVideo;
+    if (!v.videoWidth) {
+      els.statusText.textContent = "Waiting for camera frame...";
+      return;
     }
-  });
-
-  $("save-sample-btn").addEventListener("click", async () => {
-    if (!lastSnapshotBlob) return;
     clearError();
-    const chosen = $("save-class-select").value;
-    const form = new FormData();
-    form.append("file", lastSnapshotBlob, "snapshot.jpg");
-    form.append("class_name", chosen);
 
-    const msgEl = $("save-sample-msg");
-    msgEl.hidden = true;
+    const snapCanvas = document.createElement("canvas");
+    snapCanvas.width = v.videoWidth;
+    snapCanvas.height = v.videoHeight;
+    snapCanvas.getContext("2d").drawImage(v, 0, 0);
+
+    const blob = await new Promise((resolve) => snapCanvas.toBlob(resolve, "image/jpeg", 0.92));
+    if (!blob) return;
+
+    const chosenClass = els.saveClassSelect.value || "Plastic";
+    els.statusText.textContent = "Saving " + chosenClass + " sample...";
+
+    const form = new FormData();
+    form.append("file", blob, "webcam_sample.jpg");
+    form.append("class_name", chosenClass);
+
     try {
       const res = await fetch("/api/save-sample", { method: "POST", body: form });
-      if (!res.ok) {
-        let detail = `Save failed (${res.status})`;
-        try {
-          const err = await res.json();
-          if (err.detail) detail = err.detail;
-        } catch (_) {}
-        throw new Error(detail);
-      }
-      const result = await res.json();
-      msgEl.textContent = `✅ Saved to ${result.path}`;
-      msgEl.hidden = false;
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not save sample.");
+
+      els.saveMsg.textContent = "Saved to " + data.path;
+      els.saveMsg.hidden = false;
+      els.statusText.textContent = "Saved " + data.class_name + " sample!";
+      setMood("happy", "Got it! Saved that " + data.class_name.toLowerCase() + " sample to your dataset!");
+      setTimeout(() => { els.saveMsg.hidden = true; }, 3000);
     } catch (err) {
       showError(err.message);
+      els.statusText.textContent = "Could not save sample";
     }
+  }
+
+  els.saveSampleBtn.addEventListener("click", saveWebcamSample);
+  els.quickSnapshotBtn.addEventListener("click", saveWebcamSample);
+
+  els.logBtn.addEventListener("click", () => {
+    if (!lastDetectedLabel) return;
+    const cat = CATEGORY_KEYS.includes(lastDetectedLabel) ? lastDetectedLabel : "Plastic";
+    session.counts[cat] = (session.counts[cat] || 0) + 1;
+    session.totalSorted += 1;
+    session.streak += 1;
+    session.co2Kg += CO2_PER_ITEM_KG;
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch (_) { }
+    updateImpactUI();
+    els.logMsg.textContent = "Logged " + lastDetectedLabel + "! +0.25kg CO2 saved!";
+    els.logMsg.hidden = false;
+    setTimeout(() => { els.logMsg.hidden = true; }, 2200);
   });
+
+  const rankPill = document.querySelector(".rank-pill");
+  if (rankPill) {
+    rankPill.style.cursor = "pointer";
+    rankPill.addEventListener("click", () => {
+      setMood("happy", "Ranks: 0 Sorting Sprout, 3 Eco Explorer, 6 Sorting Hero!");
+    });
+  }
+
+  fetch("/api/health")
+    .then((r) => r.json())
+    .then((data) => {
+      if (Array.isArray(data.classes) && data.classes.length) {
+        els.saveClassSelect.innerHTML = data.classes
+          .map((c) => '<option value="' + c + '">' + c + "</option>")
+          .join("");
+      }
+    })
+    .catch(() => { });
+
+  updateImpactUI();
+  switchMode("photo");
 })();

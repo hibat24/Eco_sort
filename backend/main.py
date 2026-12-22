@@ -98,8 +98,6 @@ def _encode_jpeg_base64(image_bgr, quality: int = 90) -> str:
     if not ok:
         raise RuntimeError("Failed to encode annotated image as JPEG.")
     return base64.b64encode(buffer.tobytes()).decode("ascii")
-
-
 def _run_video_job(
     job_id: str,
     input_path: Path,
@@ -121,7 +119,7 @@ def _run_video_job(
                 jobs[job_id]["total_frames"] = total_read
 
     try:
-        summary_counts, processed_frames, total_read = pipe.process_video(
+        result = pipe.process_video(
             video_path=input_path,
             output_path=output_path,
             every_n=every_n,
@@ -134,10 +132,11 @@ def _run_video_job(
             jobs[job_id].update({
                 "status": "done",
                 "progress": 100.0,
-                "summary_counts": summary_counts,
+                "summary_counts": result.get("summary_counts", {}),
                 "video_url": f"/api/videos/{job_id}.mp4",
-                "processed_frames": processed_frames,
-                "total_frames": total_read,
+                "processed_frames": result.get("processed_frames", 0),
+                "total_frames": result.get("total_frames", 0),
+                "video_codec": result.get("video_codec"),
             })
     except Exception as exc:
         if output_path.exists():
@@ -160,13 +159,38 @@ def api_health():
 @app.post("/api/predict/image")
 async def api_predict_image(
     file: UploadFile = File(...),
-    yolo_conf: float = Form(0.25),
+    mode: str = Form("photo"),
+    yolo_conf: Optional[float] = Form(None),
     cls_threshold: float = Form(0.60),
+    roi: Optional[str] = Form(None),
 ):
     pipe = _get_pipeline()
     _validate_image_upload(file)
-    yolo_conf = max(0.05, min(0.95, float(yolo_conf)))
+
+    mode = (mode or "photo").lower()
+    if mode not in ("photo", "video", "webcam"):
+        mode = "photo"
+
+    # Webcam runs at a lower default threshold so small/distant items (incl. glass)
+    # are not missed during a live demo; photo/video keep the stricter default.
+    default_conf = 0.15 if mode == "webcam" else 0.25
+    if yolo_conf is None:
+        yolo_conf = default_conf
+    yolo_conf = max(0.10, min(0.95, float(yolo_conf)))
     cls_threshold = max(0.05, min(0.99, float(cls_threshold)))
+
+    # Optional center ROI (focus box) as "x,y,w,h" in full-frame pixels.
+    roi_parsed: Optional[tuple[int, int, int, int]] = None
+    if roi:
+        try:
+            parts = [float(v) for v in roi.replace(" ", "").split(",")]
+            if len(parts) == 4:
+                roi_parsed = (int(round(parts[0])), int(round(parts[1])),
+                              int(round(parts[2])), int(round(parts[3])))
+        except ValueError:
+            roi_parsed = None
+
+    focus_box = mode == "webcam" and roi_parsed is not None
 
     raw = await _read_upload_limited(file)
     try:
@@ -179,6 +203,8 @@ async def api_predict_image(
         image_pil=image_pil,
         yolo_conf=yolo_conf,
         cls_threshold=cls_threshold,
+        roi=roi_parsed,
+        focus_box=focus_box,
     )
 
     return {
@@ -186,10 +212,10 @@ async def api_predict_image(
         "height": height,
         "objects": objects,
         "fallback_used": fallback_used,
+        "focus_box": focus_box,
+        "mode": mode,
         "annotated_image": _encode_jpeg_base64(annotated_bgr),
     }
-
-
 @app.post("/api/predict/video")
 async def api_predict_video(
     file: UploadFile = File(...),
@@ -203,7 +229,7 @@ async def api_predict_video(
     every_n = max(1, min(15, int(every_n)))
     if imgsz not in (320, 416, 640):
         imgsz = 416
-    yolo_conf = max(0.05, min(0.95, float(yolo_conf)))
+    yolo_conf = max(0.10, min(0.95, float(yolo_conf)))
     cls_threshold = max(0.05, min(0.99, float(cls_threshold)))
 
     raw = await _read_upload_limited(file)
