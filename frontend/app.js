@@ -20,61 +20,69 @@
   const BIN_INFO = {
     Glass: {
       name: "Green Glass Bin",
-      guidance: "Drop off at glass bank or green bin",
-      tips: [
+      guidance: "Drop off at glass bank or bin",
+      tips: new Array(
         "Rinse out residue and remove metal lid first.",
-        "Tip: Metal caps go in the yellow recycling bin!",
-      ],
+        "Tip: Metal caps go in the metal bin!",
+        "Reuse idea: Turn clean jars into spice, tea, or pen holders."
+      ),
     },
     Plastic: {
       name: "Yellow Recycling Bin",
       guidance: "Place in yellow plastics and packaging bin",
-      tips: [
+      tips: new Array(
         "Empty all liquid and crush bottle to save space.",
         "Tip: Keep the plastic cap screwed on!",
-      ],
+        "Reuse idea: Cut the bottom half into a seedling pot or scoop."
+      ),
     },
     Metal: {
       name: "Yellow Recycling Bin",
       guidance: "Place in yellow cans and metals bin",
-      tips: [
+      tips: new Array(
         "Rinse food residue from cans before recycling.",
         "Tip: Do not crush aerosol cans.",
-      ],
+        "Reuse idea: Smooth the rim of tin cans for desk or herb pots."
+      ),
     },
     Paper: {
       name: "Blue Paper and Cardboard Bin",
       guidance: "Drop into blue paper recycling bin",
-      tips: [
+      tips: new Array(
         "Keep paper clean and dry before tossing.",
         "Tip: Greasy pizza boxes go in compost or general waste.",
-      ],
+        "Reuse idea: Cut clean one-sided sheets into scratch notepads."
+      ),
     },
     Cardboard: {
       name: "Blue Paper and Cardboard Bin",
       guidance: "Flatten and place in blue cardboard bin",
-      tips: [
+      tips: new Array(
         "Flatten boxes flat to save bin space.",
         "Tip: Remove plastic packing tape if possible.",
-      ],
+        "Reuse idea: Trim panels into drawer dividers or cable organizers."
+      ),
     },
     Organic: {
       name: "Brown Compost Bin",
       guidance: "Toss into brown organic compost bin",
-      tips: [
+      tips: new Array(
         "Remove any fruit stickers or plastic wrappers.",
         "Tip: Great for turning scraps into rich soil!",
-      ],
+        "Reuse idea: Simmer citrus peels in water as a natural cleaner."
+      ),
     },
     Other: {
       name: "General Waste Bin",
       guidance: "Dispose in regular household bin",
-      tips: [
+      tips: new Array(
         "Make sure no recyclable parts can be separated.",
         "Tip: Keeping non-recyclables out protects clean batches!",
-      ],
+        "Reuse idea: Check if intact pieces work for repairs or crafts."
+      ),
     },
   };
+
 
   const $ = (id) => document.getElementById(id);
 
@@ -147,6 +155,7 @@
   let lastDetectedLabel = null;
   let webcamStream = null;
   let webcamRunning = false;
+  let capturedSampleBlob = null;
   let webcamTimer = null;
   let pendingRequest = false;
   let focusBoxOn = true;
@@ -277,7 +286,7 @@
       els.webcamFocusBtn.hidden = false;
       els.uploadZone.hidden = true;
       els.webcamPlaceholder.hidden = false;
-      els.quickSnapshotBtn.hidden = false;
+      els.quickSnapshotBtn.hidden = true;
       els.statusText.textContent = "Click Start Camera to begin live sorting!";
     }
   }
@@ -357,9 +366,9 @@
     try {
       const form = new FormData();
       form.append("file", file, file.name);
-      form.append("every_n", "3");
-      form.append("imgsz", "416");
-      form.append("yolo_conf", String(Number(els.webYolo.value)));
+      form.append("every_n", "1");
+      form.append("imgsz", "640");
+      form.append("yolo_conf", String(Math.min(Number(els.webYolo.value), 0.18)));
       form.append("cls_threshold", String(Number(els.webCls.value)));
       const res = await fetch("/api/predict/video", { method: "POST", body: form });
       const startData = await res.json();
@@ -404,14 +413,14 @@
           showError(`Error fetching job status: ${pollErr.message}`);
         }
       }, 750);
-  } catch (err) {
-    els.videoProgressOverlay.hidden = true;
-    els.uploadZone.hidden = false;
-    showError(err.message);
-  } finally {
-    els.videoInput.value = "";
+    } catch (err) {
+      els.videoProgressOverlay.hidden = true;
+      els.uploadZone.hidden = false;
+      showError(err.message);
+    } finally {
+      els.videoInput.value = "";
+    }
   }
-}
 
   async function startWebcam() {
     clearError();
@@ -441,6 +450,7 @@
 
   function stopWebcam() {
     webcamRunning = false;
+    capturedSampleBlob = null;
     if (webcamStream) {
       webcamStream.getTracks().forEach((t) => t.stop());
       webcamStream = null;
@@ -483,17 +493,24 @@
 
   async function runWebcamLoop() {
     while (webcamRunning) {
+      if (capturedSampleBlob) {
+        await new Promise((r) => setTimeout(r, 200));
+        continue;
+      }
       const v = els.webcamVideo;
+
       if (v.readyState >= 2 && v.videoWidth > 0) {
         const c = els.webcamCanvas;
         let sx = 0, sy = 0, sw = v.videoWidth, sh = v.videoHeight;
 
         // Crop strictly inside the Focus Box so hands & room background are ignored
         if (focusBoxOn) {
-          sw = Math.round(v.videoWidth * 0.55);
-          sh = Math.round(v.videoHeight * 0.65);
-          sx = Math.round((v.videoWidth - sw) / 2);
-          sy = Math.round((v.videoHeight - sh) / 2);
+          const targetW = 640;
+          const targetH = Math.round((v.videoHeight / v.videoWidth) * targetW);
+          c.width = targetW;
+          c.height = targetH;
+          c.getContext("2d").drawImage(v, 0, 0, targetW, targetH);
+
         }
 
         const targetW = 480;
@@ -513,13 +530,14 @@
             const res = await fetch("/api/predict/image", { method: "POST", body: form });
             if (res.ok && webcamRunning) {
               const data = await res.json();
-              if (data.annotated_image) {
+              if (data.annotated_image && !capturedSampleBlob) {
                 els.stageImg.style.position = "absolute";
                 els.stageImg.style.inset = "0";
                 els.stageImg.src = "data:image/jpeg;base64," + data.annotated_image;
                 els.stageImg.hidden = false;
                 els.webcamVideo.style.opacity = "0";
               }
+
 
               const objects = Array.isArray(data.objects) ? data.objects : new Array();
               // Pick only the single largest/most confident object in the box
@@ -551,19 +569,20 @@
     els.webClsVal.textContent = Number(els.webCls.value).toFixed(2);
   });
 
-  async function saveWebcamSample() {
-    if (!webcamRunning) {
-      els.statusText.textContent = "Start the camera first to save a sample!";
+  async function captureSnapshotOnly() {
+    if (capturedSampleBlob) {
+      capturedSampleBlob = null;
+      if (els.webcamVideo.srcObject) els.webcamVideo.play().catch(() => { });
+      els.statusText.textContent = "Snapshot canceled — live view resumed.";
+      setMood("idle", "Show me a waste item and I'll help you sort it!");
+      return;
+    }
+    if (!webcamRunning || !els.webcamVideo.videoWidth) {
+      els.statusText.textContent = "Start the camera first to take a picture!";
       setMood("thinking", "Turn on the camera first so I can snap a photo!");
       return;
     }
     const v = els.webcamVideo;
-    if (!v.videoWidth) {
-      els.statusText.textContent = "Waiting for camera frame...";
-      return;
-    }
-    clearError();
-
     const snapCanvas = document.createElement("canvas");
     snapCanvas.width = v.videoWidth;
     snapCanvas.height = v.videoHeight;
@@ -572,6 +591,36 @@
     const blob = await new Promise((resolve) => snapCanvas.toBlob(resolve, "image/jpeg", 0.92));
     if (!blob) return;
 
+    capturedSampleBlob = blob;
+    v.pause();
+    els.stageImg.style.position = "absolute";
+    els.stageImg.style.inset = "0";
+    els.stageImg.src = URL.createObjectURL(blob);
+    els.stageImg.hidden = false;
+    v.style.opacity = "0";
+    els.drawer.hidden = false;
+    els.statusText.textContent = "Photo captured! Pick a category and click Save Sample.";
+    setMood("happy", "Got the shot! Pick a category and save, or click camera again to cancel.");
+  }
+
+
+  async function saveWebcamSample() {
+    let blob = capturedSampleBlob;
+    if (!blob) {
+      if (!webcamRunning || !els.webcamVideo.videoWidth) {
+        els.statusText.textContent = "Take a picture with the camera button first!";
+        return;
+      }
+      const v = els.webcamVideo;
+      const snapCanvas = document.createElement("canvas");
+      snapCanvas.width = v.videoWidth;
+      snapCanvas.height = v.videoHeight;
+      snapCanvas.getContext("2d").drawImage(v, 0, 0);
+      blob = await new Promise((resolve) => snapCanvas.toBlob(resolve, "image/jpeg", 0.92));
+    }
+    if (!blob) return;
+
+    clearError();
     const chosenClass = els.saveClassSelect.value || "Plastic";
     els.statusText.textContent = "Saving " + chosenClass + " sample...";
 
@@ -584,10 +633,14 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Could not save sample.");
 
+      capturedSampleBlob = null;
+
+      if (els.webcamVideo.srcObject) els.webcamVideo.play().catch(() => { });
+
       els.saveMsg.textContent = "Saved to " + data.path;
       els.saveMsg.hidden = false;
-      els.statusText.textContent = "Saved " + data.class_name + " sample!";
-      setMood("happy", "Got it! Saved that " + data.class_name.toLowerCase() + " sample to your dataset!");
+      els.statusText.textContent = "Saved " + data.class_name + " sample! Live view resumed.";
+      setMood("happy", "Saved that " + data.class_name.toLowerCase() + " sample! Ready for the next one.");
       setTimeout(() => { els.saveMsg.hidden = true; }, 3000);
     } catch (err) {
       showError(err.message);
@@ -595,8 +648,8 @@
     }
   }
 
+  els.quickSnapshotBtn.addEventListener("click", captureSnapshotOnly);
   els.saveSampleBtn.addEventListener("click", saveWebcamSample);
-  els.quickSnapshotBtn.addEventListener("click", saveWebcamSample);
 
   els.logBtn.addEventListener("click", () => {
     if (!lastDetectedLabel) return;
