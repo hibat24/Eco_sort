@@ -366,8 +366,8 @@
     try {
       const form = new FormData();
       form.append("file", file, file.name);
-      form.append("every_n", "1");
-      form.append("imgsz", "640");
+      form.append("every_n", "3");
+      form.append("imgsz", "416");
       form.append("yolo_conf", String(Math.min(Number(els.webYolo.value), 0.18)));
       form.append("cls_threshold", String(Number(els.webCls.value)));
       const res = await fetch("/api/predict/video", { method: "POST", body: form });
@@ -530,13 +530,13 @@
             const res = await fetch("/api/predict/image", { method: "POST", body: form });
             if (res.ok && webcamRunning) {
               const data = await res.json();
-              if (data.annotated_image && !capturedSampleBlob) {
-                els.stageImg.style.position = "absolute";
-                els.stageImg.style.inset = "0";
-                els.stageImg.src = "data:image/jpeg;base64," + data.annotated_image;
-                els.stageImg.hidden = false;
-                els.webcamVideo.style.opacity = "0";
-              }
+              // if (data.annotated_image && !capturedSampleBlob) {
+              //   els.stageImg.style.position = "absolute";
+              //   els.stageImg.style.inset = "0";
+              //   els.stageImg.src = "data:image/jpeg;base64," + data.annotated_image;
+              //   els.stageImg.hidden = false;
+              //   els.webcamVideo.style.opacity = "0";
+              // }
 
 
               const objects = Array.isArray(data.objects) ? data.objects : new Array();

@@ -86,7 +86,14 @@ def pad_to_square(image: Image.Image, fill=(114, 114, 114)) -> Image.Image:
 
 
 def _ffmpeg_exe() -> Optional[str]:
-    return shutil.which("ffmpeg")
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
 
 
 def _ffprobe_exe() -> Optional[str]:
